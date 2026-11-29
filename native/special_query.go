@@ -183,51 +183,87 @@ func (s *Store) LookupIndexGeo(ctx context.Context, ns uint32, rawAttr string, f
 // LookupIndexVector executes HNSW vector similarity search directly on Flat Storage and computes
 // exact similarity scores and distances for the returned candidates.
 func (s *Store) LookupIndexVector(ctx context.Context, ns uint32, rawAttr string, queryVec []float32, topK int, ef int, distThreshold *float64, metric string) ([]VectorMatch, error) {
+	return s.LookupIndexVectorWithFilter(ctx, ns, rawAttr, queryVec, topK, ef, distThreshold, metric, nil)
+}
+
+// LookupIndexVectorWithFilter executes hybrid Pre-Filtered vector similarity search:
+//   - When `allowedUIDs` is small (<= max(topK*4, 64)), runs a single-RPC exact brute-force
+//     BatchGet + exact scoring (100% recall, 0 HNSW graph hops).
+//   - Otherwise runs HNSW backed by the process-wide SharedVectorCache with `allowedUIDs`
+//     pushed directly into HNSW's SearchFilter for true Pre-Filtered ANN traversal.
+func (s *Store) LookupIndexVectorWithFilter(ctx context.Context, ns uint32, rawAttr string, queryVec []float32, topK int, ef int, distThreshold *float64, metric string, allowedUIDs map[uint64]struct{}) ([]VectorMatch, error) {
 	if len(queryVec) == 0 || topK <= 0 {
 		return nil, nil
 	}
-	fullAttr := x.NamespaceAttr(uint64(ns), rawAttr)
-	specs, err := schema.State().FactoryCreateSpec(ctx, fullAttr)
-	if err != nil || len(specs) == 0 {
-		return nil, err
-	}
-	readTs := s.readTimestamp(ctx)
-	viCache := worker.NewFlatViCache(readTs)
-	qc := hnsw.NewQueryCache(viCache, readTs)
-
-	indexer, err := specs[0].CreateIndex(fullAttr)
-	if err != nil {
-		return nil, err
-	}
-
-	var nnUids []uint64
-	opts := index.VectorIndexOptions[float32]{
-		Filter:            index.AcceptAll[float32],
-		EfOverride:        ef,
-		DistanceThreshold: distThreshold,
-	}
-	hasOpts := ef > 0 || distThreshold != nil
-	if o, ok := indexer.(index.OptionalSearchOptions[float32]); ok && hasOpts {
-		nnUids, err = o.SearchWithOptions(ctx, qc, queryVec, topK, opts)
-	} else {
-		nnUids, err = indexer.Search(ctx, qc, queryVec, topK, index.AcceptAll[float32])
-	}
-	if err != nil {
-		if strings.Contains(err.Error(), hnsw.EmptyHNSWTreeError+": "+badger.ErrKeyNotFound.Error()) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	if len(nnUids) == 0 {
+	if allowedUIDs != nil && len(allowedUIDs) == 0 {
 		return nil, nil
 	}
 
-	// Deduplicate and sort for BatchGet.
-	sort.Slice(nnUids, func(i, j int) bool { return nnUids[i] < nnUids[j] })
-	uniq := nnUids[:0]
-	for _, u := range nnUids {
-		if len(uniq) == 0 || uniq[len(uniq)-1] != u {
+	readTs := s.readTimestamp(ctx)
+	var uniq []uint64
+
+	// Hybrid Exact Brute-Force fast path for selective pre-filters (Qdrant/Milvus strategy).
+	exactCutoff := topK * 4
+	if exactCutoff < 64 {
+		exactCutoff = 64
+	}
+	if allowedUIDs != nil && len(allowedUIDs) <= exactCutoff {
+		uniq = make([]uint64, 0, len(allowedUIDs))
+		for u := range allowedUIDs {
 			uniq = append(uniq, u)
+		}
+		sort.Slice(uniq, func(i, j int) bool { return uniq[i] < uniq[j] })
+	} else {
+		fullAttr := x.NamespaceAttr(uint64(ns), rawAttr)
+		specs, err := schema.State().FactoryCreateSpec(ctx, fullAttr)
+		if err != nil || len(specs) == 0 {
+			return nil, err
+		}
+		viCache := DefaultVectorCache().Wrap(worker.NewFlatViCache(readTs))
+		qc := hnsw.NewQueryCache(viCache, readTs)
+
+		indexer, err := specs[0].CreateIndex(fullAttr)
+		if err != nil {
+			return nil, err
+		}
+
+		filterFn := index.AcceptAll[float32]
+		if allowedUIDs != nil {
+			filterFn = func(_, _ []float32, uid uint64) bool {
+				_, ok := allowedUIDs[uid]
+				return ok
+			}
+		}
+
+		var nnUids []uint64
+		opts := index.VectorIndexOptions[float32]{
+			Filter:            filterFn,
+			EfOverride:        ef,
+			DistanceThreshold: distThreshold,
+		}
+		hasOpts := ef > 0 || distThreshold != nil || allowedUIDs != nil
+		if o, ok := indexer.(index.OptionalSearchOptions[float32]); ok && hasOpts {
+			nnUids, err = o.SearchWithOptions(ctx, qc, queryVec, topK, opts)
+		} else {
+			nnUids, err = indexer.Search(ctx, qc, queryVec, topK, filterFn)
+		}
+		if err != nil {
+			if strings.Contains(err.Error(), hnsw.EmptyHNSWTreeError+": "+badger.ErrKeyNotFound.Error()) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		if len(nnUids) == 0 {
+			return nil, nil
+		}
+
+		// Deduplicate and sort for BatchGet.
+		sort.Slice(nnUids, func(i, j int) bool { return nnUids[i] < nnUids[j] })
+		uniq = nnUids[:0]
+		for _, u := range nnUids {
+			if len(uniq) == 0 || uniq[len(uniq)-1] != u {
+				uniq = append(uniq, u)
+			}
 		}
 	}
 
@@ -249,11 +285,23 @@ func (s *Store) LookupIndexVector(ctx context.Context, ns uint32, rawAttr string
 		}
 		candVec := types.BytesAsFloatArray(vecBytes)
 		dist, score := computeVectorMetric(queryVec, candVec, mLower)
+		if distThreshold != nil && dist > *distThreshold {
+			continue
+		}
 		matches = append(matches, VectorMatch{
 			UID:      uid,
 			Score:    score,
 			Distance: dist,
 		})
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].Distance != matches[j].Distance {
+			return matches[i].Distance < matches[j].Distance
+		}
+		return matches[i].UID < matches[j].UID
+	})
+	if topK > 0 && len(matches) > topK {
+		matches = matches[:topK]
 	}
 	return matches, nil
 }

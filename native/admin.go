@@ -56,6 +56,7 @@ func (s *Store) DropAll(ctx context.Context) error {
 	_, err := worker.MutateOverNetwork(ctx, m)
 	if err == nil {
 		DefaultCatalog().ResetLocalForTest(0, 0)
+		DefaultVectorCache().InvalidateAll()
 	}
 	return err
 }
@@ -67,6 +68,9 @@ func (s *Store) DropData(ctx context.Context) error {
 		DropOp:  pb.Mutations_DATA,
 	}
 	_, err := worker.MutateOverNetwork(ctx, m)
+	if err == nil {
+		DefaultVectorCache().InvalidateAll()
+	}
 	return err
 }
 

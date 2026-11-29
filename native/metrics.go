@@ -15,6 +15,8 @@ type EngineMetrics struct {
 	NodeRowsDeleted       atomic.Int64
 	CompositeScansTotal   atomic.Int64
 	CoveringScansTotal    atomic.Int64
+	VectorCacheHits       atomic.Int64
+	VectorCacheMisses     atomic.Int64
 }
 
 // GlobalMetrics is the process-wide metrics singleton.
@@ -33,5 +35,7 @@ func (m *EngineMetrics) Snapshot() map[string]int64 {
 		"node_rows_deleted":        m.NodeRowsDeleted.Load(),
 		"composite_scans_total":    m.CompositeScansTotal.Load(),
 		"covering_scans_total":     m.CoveringScansTotal.Load(),
+		"vector_cache_hits":        m.VectorCacheHits.Load(),
+		"vector_cache_misses":      m.VectorCacheMisses.Load(),
 	}
 }

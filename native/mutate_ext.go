@@ -242,6 +242,9 @@ func (t *Txn) insertVectorHNSW(ctx context.Context, fullAttr string, uid uint64,
 		eShardID := flat.CalculateShardID(e.Entity, 0)
 		_ = t.store.engine.SetData(t.kvTxn, eShardID, uint32(ns64), eAttrID, e.Entity, 0, e.Value)
 	}
+	if len(edges) > 0 {
+		DefaultVectorCache().InvalidateAll()
+	}
 	return nil
 }
 
