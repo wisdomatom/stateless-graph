@@ -52,11 +52,12 @@ type CatalogField struct {
 // CatalogSchema is the per-schema descriptor stored as its own independent KV
 // under `__catalog.schema.<TypeID>` (O(1) per schema, scales to 1M+ schemas).
 type CatalogSchema struct {
-	TypeName    string         `json:"typeName"`
-	TypeID      uint32         `json:"typeID"`
-	Version     uint64         `json:"version"`
-	IsInterface bool           `json:"isInterface,omitempty"`
-	Fields      []CatalogField `json:"fields"`
+	TypeName    string          `json:"typeName"`
+	TypeID      uint32          `json:"typeID"`
+	Version     uint64          `json:"version"`
+	IsInterface bool            `json:"isInterface,omitempty"`
+	Fields      []CatalogField  `json:"fields"`
+	GraphQLJSON json.RawMessage `json:"graphqlJson,omitempty"`
 }
 
 // CatalogDiff is a tiny incremental change log entry stored under `__catalog.diff.<ver>`.
@@ -96,6 +97,15 @@ func encodeCatalogDiffKey(ns uint32, ver uint64) []byte {
 	buf[6] = flat.KeyTypeSchema
 	buf[7] = catalogTagDiff
 	binary.BigEndian.PutUint64(buf[8:16], ver)
+	return buf
+}
+
+func catalogSchemaPrefix(ns uint32) []byte {
+	buf := make([]byte, 8)
+	binary.BigEndian.PutUint16(buf[0:2], 0)
+	binary.BigEndian.PutUint32(buf[2:6], ns)
+	buf[6] = flat.KeyTypeSchema
+	buf[7] = catalogTagSchema
 	return buf
 }
 
@@ -171,6 +181,18 @@ func (cm *CatalogManager) GetSchema(ns uint32, typeID uint32) (*CatalogSchema, b
 		}
 	}
 	return nil, false
+}
+
+// ListSchemas returns all locally cached CatalogSchemas for namespace ns.
+func (cm *CatalogManager) ListSchemas(ns uint32) []*CatalogSchema {
+	var out []*CatalogSchema
+	cm.getNS(ns).schemas.Range(func(_, v any) bool {
+		if sc, ok := v.(*CatalogSchema); ok && sc != nil {
+			out = append(out, sc)
+		}
+		return true
+	})
+	return out
 }
 
 // ResetLocalForTest overrides local version/lease (used in multi-instance sync tests).
@@ -342,58 +364,96 @@ func (cm *CatalogManager) SyncCatalog(ctx context.Context, store *Store, ns uint
 		return nil, nil
 	}
 
-	// Scan incremental diffs in (localVer, remoteVer].
-	diffPrefix := catalogDiffPrefix(ns)
-	startKey := encodeCatalogDiffKey(ns, localVer+1)
-	it := rTxn.NewIterator(x.KVIterOpts{
-		Prefix:         diffPrefix,
-		PrefetchValues: true,
-		PrefetchSize:   64,
-	})
 	var diffs []CatalogDiff
-	affectedTypeIDs := make(map[uint32]struct{})
-	for it.Seek(startKey); it.Valid(); it.Next() {
-		k := it.Item().Key()
-		if len(k) != 16 || !bytes.HasPrefix(k, diffPrefix) {
-			break
-		}
-		ver := binary.BigEndian.Uint64(k[8:16])
-		if ver > remoteVer {
-			break
-		}
-		raw, err := it.Item().ValueCopy(nil)
-		if err != nil {
-			continue
-		}
-		var d CatalogDiff
-		if uerr := json.Unmarshal(raw, &d); uerr == nil {
-			diffs = append(diffs, d)
-			for _, tid := range d.TypeIDs {
-				affectedTypeIDs[tid] = struct{}{}
+	if localVer == 0 {
+		// Cold start: scan all per-schema KVs directly in 1 pass instead of replaying historical diffs.
+		schemaPrefix := catalogSchemaPrefix(ns)
+		it := rTxn.NewIterator(x.KVIterOpts{
+			Prefix:         schemaPrefix,
+			PrefetchValues: true,
+			PrefetchSize:   128,
+		})
+		var typeIDs []uint32
+		var typeNames []string
+		for it.Seek(schemaPrefix); it.Valid(); it.Next() {
+			k := it.Item().Key()
+			if len(k) != 12 || !bytes.HasPrefix(k, schemaPrefix) {
+				break
 			}
-		}
-	}
-	it.Close()
-
-	// BatchGet ONLY the affected per-schema descriptors!
-	if len(affectedTypeIDs) > 0 {
-		keys := make([][]byte, 0, len(affectedTypeIDs))
-		for tid := range affectedTypeIDs {
-			keys = append(keys, encodeCatalogSchemaKey(ns, tid))
-		}
-		resMap, err := rTxn.BatchGet(keys)
-		if err != nil {
-			return nil, errors.Wrap(err, "catalog: batch get modified schemas")
-		}
-		for _, k := range keys {
-			raw, ok := resMap[string(k)]
-			if !ok || len(raw) == 0 {
+			raw, err := it.Item().ValueCopy(nil)
+			if err != nil || len(raw) == 0 {
 				continue
 			}
 			var sc CatalogSchema
 			if uerr := json.Unmarshal(raw, &sc); uerr == nil {
 				applyCatalogSchemaLocal(ns, &sc)
 				st.schemas.Store(sc.TypeID, &sc)
+				typeIDs = append(typeIDs, sc.TypeID)
+				typeNames = append(typeNames, sc.TypeName)
+			}
+		}
+		it.Close()
+		if len(typeIDs) > 0 {
+			diffs = append(diffs, CatalogDiff{
+				Version:   remoteVer,
+				Action:    "upsert",
+				TypeIDs:   typeIDs,
+				TypeNames: typeNames,
+			})
+		}
+	} else {
+		// Warm incremental sync: scan ONLY diffs in (localVer, remoteVer] and BatchGet modified schemas.
+		diffPrefix := catalogDiffPrefix(ns)
+		startKey := encodeCatalogDiffKey(ns, localVer+1)
+		it := rTxn.NewIterator(x.KVIterOpts{
+			Prefix:         diffPrefix,
+			PrefetchValues: true,
+			PrefetchSize:   64,
+		})
+		affectedTypeIDs := make(map[uint32]struct{})
+		for it.Seek(startKey); it.Valid(); it.Next() {
+			k := it.Item().Key()
+			if len(k) != 16 || !bytes.HasPrefix(k, diffPrefix) {
+				break
+			}
+			ver := binary.BigEndian.Uint64(k[8:16])
+			if ver > remoteVer {
+				break
+			}
+			raw, err := it.Item().ValueCopy(nil)
+			if err != nil {
+				continue
+			}
+			var d CatalogDiff
+			if uerr := json.Unmarshal(raw, &d); uerr == nil {
+				diffs = append(diffs, d)
+				for _, tid := range d.TypeIDs {
+					affectedTypeIDs[tid] = struct{}{}
+				}
+			}
+		}
+		it.Close()
+
+		// BatchGet ONLY the affected per-schema descriptors!
+		if len(affectedTypeIDs) > 0 {
+			keys := make([][]byte, 0, len(affectedTypeIDs))
+			for tid := range affectedTypeIDs {
+				keys = append(keys, encodeCatalogSchemaKey(ns, tid))
+			}
+			resMap, err := rTxn.BatchGet(keys)
+			if err != nil {
+				return nil, errors.Wrap(err, "catalog: batch get modified schemas")
+			}
+			for _, k := range keys {
+				raw, ok := resMap[string(k)]
+				if !ok || len(raw) == 0 {
+					continue
+				}
+				var sc CatalogSchema
+				if uerr := json.Unmarshal(raw, &sc); uerr == nil {
+					applyCatalogSchemaLocal(ns, &sc)
+					st.schemas.Store(sc.TypeID, &sc)
+				}
 			}
 		}
 	}
