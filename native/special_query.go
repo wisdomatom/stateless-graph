@@ -5,13 +5,16 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"math"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/dgraph-io/badger/v4"
 	"github.com/twpayne/go-geom"
 	"github.com/twpayne/go-geom/encoding/geojson"
+	"github.com/twpayne/go-geom/encoding/wkb"
 
 	"github.com/wisdomatom/stateless-graph/algo"
 	"github.com/wisdomatom/stateless-graph/protos/pb"
@@ -118,8 +121,151 @@ func (s *Store) BatchGetNodeListFields(ctx context.Context, ns uint32, uids []ui
 	return rows, nil
 }
 
+// GeoMatch holds a matched UID along with its exact spherical great-circle distance in meters.
+type GeoMatch struct {
+	UID      uint64
+	Distance float64 // meters
+}
+
+const (
+	earthRadiusMeters  = 6371008.8
+	geoScanConcurrency = 16
+	geoPreFilterCutoff = 256
+)
+
+// haversineMeters computes exact great-circle spherical distance in meters between (lon1, lat1) and (lon2, lat2).
+func haversineMeters(lon1, lat1, lon2, lat2 float64) float64 {
+	const degToRad = math.Pi / 180.0
+	dLat := (lat2 - lat1) * degToRad
+	dLon := (lon2 - lon1) * degToRad
+	la1 := lat1 * degToRad
+	la2 := lat2 * degToRad
+	sinDLat := math.Sin(dLat * 0.5)
+	sinDLon := math.Sin(dLon * 0.5)
+	a := sinDLat*sinDLat + math.Cos(la1)*math.Cos(la2)*sinDLon*sinDLon
+	if a > 1.0 {
+		a = 1.0
+	}
+	return 2.0 * earthRadiusMeters * math.Asin(math.Sqrt(a))
+}
+
+func extractRepresentativeCoord(wkbBytes []byte) (lon, lat float64, ok bool) {
+	g, err := wkb.Unmarshal(wkbBytes)
+	if err != nil || g == nil {
+		return 0, 0, false
+	}
+	coords := g.FlatCoords()
+	stride := g.Stride()
+	if stride < 2 || len(coords) < 2 {
+		return 0, 0, false
+	}
+	if _, isPt := g.(*geom.Point); isPt {
+		return coords[0], coords[1], true
+	}
+	// Centroid of vertices for Polygon / MultiPoint / LineString
+	count := len(coords) / stride
+	var sumLon, sumLat float64
+	for i := 0; i < count; i++ {
+		sumLon += coords[i*stride]
+		sumLat += coords[i*stride+1]
+	}
+	return sumLon / float64(count), sumLat / float64(count), true
+}
+
+func (s *Store) scanGeoCandidates(ctx context.Context, ns uint32, attrID uint32, tokens []string, readTs uint64, allowedUIDs map[uint64]struct{}) ([]uint64, error) {
+	if allowedUIDs != nil && len(allowedUIDs) == 0 {
+		return nil, nil
+	}
+	// Hybrid Pre-Filter fast path: when selective scalar filters already narrowed candidates
+	// to <= 256 UIDs, skip S2 cell index scans and go straight to 1 BatchGet + MatchGeo.
+	if allowedUIDs != nil && len(allowedUIDs) <= geoPreFilterCutoff {
+		cands := make([]uint64, 0, len(allowedUIDs))
+		for u := range allowedUIDs {
+			cands = append(cands, u)
+		}
+		sort.Slice(cands, func(i, j int) bool { return cands[i] < cands[j] })
+		return cands, nil
+	}
+
+	// Parallel S2 Cell Token scan (up to 16 goroutines sharing the same readTs).
+	workers := len(tokens)
+	if workers > geoScanConcurrency {
+		workers = geoScanConcurrency
+	}
+	lists := make([]*pb.List, len(tokens))
+	jobs := make(chan int, len(tokens))
+	for i := range tokens {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	var firstErr error
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rTxn := s.db.NewTransactionAt(readTs, false)
+			defer rTxn.Discard()
+			for idx := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				uids, serr := s.engine.ScanIndex(rTxn, 0, ns, attrID, []byte(tokens[idx]))
+				if serr != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = serr
+					}
+					errMu.Unlock()
+					return
+				}
+				if len(uids) > 0 {
+					lists[idx] = &pb.List{Uids: uids}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+
+	nonEmpty := make([]*pb.List, 0, len(lists))
+	for _, l := range lists {
+		if l != nil && len(l.Uids) > 0 {
+			nonEmpty = append(nonEmpty, l)
+		}
+	}
+	if len(nonEmpty) == 0 {
+		return nil, nil
+	}
+	merged := algo.MergeSorted(nonEmpty)
+	if merged == nil || len(merged.Uids) == 0 {
+		return nil, nil
+	}
+
+	if allowedUIDs == nil {
+		return merged.Uids, nil
+	}
+	// Prune candidates against allowedUIDs BEFORE BatchGet row hydration!
+	pruned := make([]uint64, 0, minInt(len(merged.Uids), len(allowedUIDs)))
+	for _, u := range merged.Uids {
+		if _, ok := allowedUIDs[u]; ok {
+			pruned = append(pruned, u)
+		}
+	}
+	return pruned, nil
+}
+
 // LookupIndexGeo executes geo queries (near, within, contains, intersects) directly on Flat Storage.
 func (s *Store) LookupIndexGeo(ctx context.Context, ns uint32, rawAttr string, funcName string, args []string) ([]uint64, error) {
+	return s.LookupIndexGeoWithFilter(ctx, ns, rawAttr, funcName, args, nil)
+}
+
+// LookupIndexGeoWithFilter executes concurrent S2 cell geo queries with optional pre-filtering.
+func (s *Store) LookupIndexGeoWithFilter(ctx context.Context, ns uint32, rawAttr string, funcName string, args []string, allowedUIDs map[uint64]struct{}) ([]uint64, error) {
 	tokens, qData, err := types.GetGeoTokens(&pb.SrcFunction{
 		Name: funcName,
 		Args: args,
@@ -133,35 +279,19 @@ func (s *Store) LookupIndexGeo(ctx context.Context, ns uint32, rawAttr string, f
 	tok.EncodeGeoTokens(tokens)
 
 	readTs := s.readTimestamp(ctx)
-	rTxn := s.db.NewTransactionAt(readTs, false)
-	defer rTxn.Discard()
-
 	attrID := flat.PredicateToAttrID(rawAttr)
-	lists := make([]*pb.List, 0, len(tokens))
-	for _, token := range tokens {
-		uids, serr := s.engine.ScanIndex(rTxn, 0, ns, attrID, []byte(token))
-		if serr != nil {
-			return nil, serr
-		}
-		if len(uids) > 0 {
-			lists = append(lists, &pb.List{Uids: uids})
-		}
-	}
-	if len(lists) == 0 {
-		return nil, nil
-	}
-	merged := algo.MergeSorted(lists)
-	if merged == nil || len(merged.Uids) == 0 {
-		return nil, nil
+	cands, err := s.scanGeoCandidates(ctx, ns, attrID, tokens, readTs, allowedUIDs)
+	if err != nil || len(cands) == 0 {
+		return nil, err
 	}
 
 	// Exact verification against stored geometry using types.MatchGeo.
-	vals, present, err := s.batchGetSingleAttrFromRow(ctx, ns, rawAttr, attrID, merged.Uids, readTs)
+	vals, present, err := s.batchGetSingleAttrFromRow(ctx, ns, rawAttr, attrID, cands, readTs)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]uint64, 0, len(merged.Uids))
-	for i, uid := range merged.Uids {
+	out := make([]uint64, 0, len(cands))
+	for i, uid := range cands {
 		if !present[i] {
 			continue
 		}
@@ -178,6 +308,65 @@ func (s *Store) LookupIndexGeo(ctx context.Context, ns uint32, rawAttr string, f
 		}
 	}
 	return out, nil
+}
+
+// LookupIndexGeoNear executes a concurrent S2 `near` query with optional pre-filtering,
+// computes exact spherical great-circle distances (meters), and returns matches sorted nearest-first.
+func (s *Store) LookupIndexGeoNear(ctx context.Context, ns uint32, rawAttr string, lon, lat, maxDistMeters float64, allowedUIDs map[uint64]struct{}) ([]GeoMatch, error) {
+	ptArg := fmt.Sprintf("[%v, %v]", lon, lat)
+	distArg := fmt.Sprintf("%f", maxDistMeters)
+	tokens, qData, err := types.GetGeoTokens(&pb.SrcFunction{
+		Name: "near",
+		Args: []string{ptArg, distArg},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(tokens) == 0 {
+		return nil, nil
+	}
+	tok.EncodeGeoTokens(tokens)
+
+	readTs := s.readTimestamp(ctx)
+	attrID := flat.PredicateToAttrID(rawAttr)
+	cands, err := s.scanGeoCandidates(ctx, ns, attrID, tokens, readTs, allowedUIDs)
+	if err != nil || len(cands) == 0 {
+		return nil, err
+	}
+
+	vals, present, err := s.batchGetSingleAttrFromRow(ctx, ns, rawAttr, attrID, cands, readTs)
+	if err != nil {
+		return nil, err
+	}
+	matches := make([]GeoMatch, 0, len(cands))
+	for i, uid := range cands {
+		if !present[i] {
+			continue
+		}
+		rawBytes, ok := vals[i].Value.([]byte)
+		if !ok {
+			continue
+		}
+		tv := pb.TaskValue{
+			ValType: pb.Posting_ValType(vals[i].Tid),
+			Val:     rawBytes,
+		}
+		if !types.MatchGeo(&tv, qData) {
+			continue
+		}
+		dist := 0.0
+		if pLon, pLat, okCoord := extractRepresentativeCoord(rawBytes); okCoord {
+			dist = haversineMeters(lon, lat, pLon, pLat)
+		}
+		matches = append(matches, GeoMatch{UID: uid, Distance: dist})
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].Distance != matches[j].Distance {
+			return matches[i].Distance < matches[j].Distance
+		}
+		return matches[i].UID < matches[j].UID
+	})
+	return matches, nil
 }
 
 // LookupIndexVector executes HNSW vector similarity search directly on Flat Storage and computes
