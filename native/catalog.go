@@ -195,6 +195,22 @@ func (cm *CatalogManager) ListSchemas(ns uint32) []*CatalogSchema {
 	return out
 }
 
+// IsFieldIndexQueryable returns false if the field is currently in an Online DDL
+// non-public state (`write_only` or `delete_only`), preventing queries from reading
+// an incomplete index before backfill finishes.
+func (cm *CatalogManager) IsFieldIndexQueryable(ns uint32, typeName, predicate string) bool {
+	sc, ok := cm.GetSchema(ns, flat.TypeNameToTypeID(typeName))
+	if !ok {
+		return true
+	}
+	for _, f := range sc.Fields {
+		if f.Predicate == predicate {
+			return f.State != FieldStateWriteOnly && f.State != FieldStateDeleteOnly
+		}
+	}
+	return true
+}
+
 // ResetLocalForTest overrides local version/lease (used in multi-instance sync tests).
 func (cm *CatalogManager) ResetLocalForTest(ns uint32, ver uint64, clearPredicates ...string) {
 	st := cm.getNS(ns)
@@ -222,8 +238,10 @@ func (cm *CatalogManager) EnsureLease(ctx context.Context, store *Store, ns uint
 	}
 	st := cm.getNS(ns)
 	if time.Now().UnixNano() < st.leaseExpireAt.Load() {
+		GlobalMetrics.CatalogLeaseHits.Add(1)
 		return nil
 	}
+	GlobalMetrics.CatalogLeaseRefreshes.Add(1)
 	_, err := cm.SyncCatalog(ctx, store, ns)
 	return err
 }
@@ -403,6 +421,7 @@ func (cm *CatalogManager) SyncCatalog(ctx context.Context, store *Store, ns uint
 		}
 	} else {
 		// Warm incremental sync: scan ONLY diffs in (localVer, remoteVer] and BatchGet modified schemas.
+		// If intermediate diffs were compacted by GC (first diff version > localVer+1), fall back to full prefix scan.
 		diffPrefix := catalogDiffPrefix(ns)
 		startKey := encodeCatalogDiffKey(ns, localVer+1)
 		it := rTxn.NewIterator(x.KVIterOpts{
@@ -411,6 +430,8 @@ func (cm *CatalogManager) SyncCatalog(ctx context.Context, store *Store, ns uint
 			PrefetchSize:   64,
 		})
 		affectedTypeIDs := make(map[uint32]struct{})
+		needFullFallback := false
+		firstSeen := false
 		for it.Seek(startKey); it.Valid(); it.Next() {
 			k := it.Item().Key()
 			if len(k) != 16 || !bytes.HasPrefix(k, diffPrefix) {
@@ -419,6 +440,13 @@ func (cm *CatalogManager) SyncCatalog(ctx context.Context, store *Store, ns uint
 			ver := binary.BigEndian.Uint64(k[8:16])
 			if ver > remoteVer {
 				break
+			}
+			if !firstSeen {
+				firstSeen = true
+				if ver > localVer+1 {
+					needFullFallback = true
+					break
+				}
 			}
 			raw, err := it.Item().ValueCopy(nil)
 			if err != nil {
@@ -433,9 +461,48 @@ func (cm *CatalogManager) SyncCatalog(ctx context.Context, store *Store, ns uint
 			}
 		}
 		it.Close()
+		if !firstSeen && remoteVer > localVer {
+			needFullFallback = true
+		}
 
-		// BatchGet ONLY the affected per-schema descriptors!
-		if len(affectedTypeIDs) > 0 {
+		if needFullFallback {
+			diffs = nil
+			schemaPrefix := catalogSchemaPrefix(ns)
+			sit := rTxn.NewIterator(x.KVIterOpts{
+				Prefix:         schemaPrefix,
+				PrefetchValues: true,
+				PrefetchSize:   128,
+			})
+			var typeIDs []uint32
+			var typeNames []string
+			for sit.Seek(schemaPrefix); sit.Valid(); sit.Next() {
+				k := sit.Item().Key()
+				if len(k) != 12 || !bytes.HasPrefix(k, schemaPrefix) {
+					break
+				}
+				raw, err := sit.Item().ValueCopy(nil)
+				if err != nil || len(raw) == 0 {
+					continue
+				}
+				var sc CatalogSchema
+				if uerr := json.Unmarshal(raw, &sc); uerr == nil {
+					applyCatalogSchemaLocal(ns, &sc)
+					st.schemas.Store(sc.TypeID, &sc)
+					typeIDs = append(typeIDs, sc.TypeID)
+					typeNames = append(typeNames, sc.TypeName)
+				}
+			}
+			sit.Close()
+			if len(typeIDs) > 0 {
+				diffs = append(diffs, CatalogDiff{
+					Version:   remoteVer,
+					Action:    "upsert",
+					TypeIDs:   typeIDs,
+					TypeNames: typeNames,
+				})
+			}
+		} else if len(affectedTypeIDs) > 0 {
+			// BatchGet ONLY the affected per-schema descriptors!
 			keys := make([][]byte, 0, len(affectedTypeIDs))
 			for tid := range affectedTypeIDs {
 				keys = append(keys, encodeCatalogSchemaKey(ns, tid))
@@ -456,6 +523,10 @@ func (cm *CatalogManager) SyncCatalog(ctx context.Context, store *Store, ns uint
 				}
 			}
 		}
+	}
+
+	if len(diffs) > 0 {
+		GlobalMetrics.CatalogDiffsSynced.Add(int64(len(diffs)))
 	}
 
 	st.localVersion.Store(remoteVer)
@@ -555,4 +626,64 @@ func (s *Store) PublishSchemas(ctx context.Context, ns uint32, schemas []Catalog
 // SyncCatalog is a convenience method on *Store delegating to DefaultCatalog().
 func (s *Store) SyncCatalog(ctx context.Context, ns uint32) ([]CatalogDiff, error) {
 	return DefaultCatalog().SyncCatalog(ctx, s, ns)
+}
+
+// CompactDiffs garbage-collects historical `__catalog.diff.<ver>` entries older than
+// (currentVersion - keepLast). Instances that lag beyond the retention window automatically
+// fall back to a single prefix scan of `__catalog.schema.*` on their next SyncCatalog.
+func (cm *CatalogManager) CompactDiffs(ctx context.Context, store *Store, ns uint32, keepLast uint64) (int64, error) {
+	if store == nil || keepLast == 0 {
+		return 0, nil
+	}
+	rTxn, cleanup := store.readKVTxn(ctx)
+	var curVer uint64
+	if item, err := rTxn.Get(encodeCatalogVersionKey(ns)); err == nil {
+		if vb, verr := item.ValueCopy(nil); verr == nil && len(vb) == 8 {
+			curVer = binary.BigEndian.Uint64(vb)
+		}
+	}
+	if curVer <= keepLast {
+		cleanup()
+		return 0, nil
+	}
+	cutoff := curVer - keepLast
+	diffPrefix := catalogDiffPrefix(ns)
+	it := rTxn.NewIterator(x.KVIterOpts{
+		Prefix:         diffPrefix,
+		PrefetchValues: false,
+		KeyOnly:        true,
+	})
+	var keysToDelete [][]byte
+	for it.Seek(diffPrefix); it.Valid(); it.Next() {
+		k := it.Item().Key()
+		if len(k) != 16 || !bytes.HasPrefix(k, diffPrefix) {
+			break
+		}
+		ver := binary.BigEndian.Uint64(k[8:16])
+		if ver > cutoff {
+			break
+		}
+		cp := make([]byte, len(k))
+		copy(cp, k)
+		keysToDelete = append(keysToDelete, cp)
+	}
+	it.Close()
+	cleanup()
+
+	if len(keysToDelete) == 0 {
+		return 0, nil
+	}
+	wTxn := store.Begin(ns, true)
+	defer wTxn.Discard()
+	for _, k := range keysToDelete {
+		if err := wTxn.kvTxn.Delete(k); err != nil {
+			return 0, err
+		}
+	}
+	if err := wTxn.Commit(ctx); err != nil {
+		return 0, err
+	}
+	deleted := int64(len(keysToDelete))
+	GlobalMetrics.CatalogDiffsCompacted.Add(deleted)
+	return deleted, nil
 }

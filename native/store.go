@@ -95,6 +95,20 @@ func (s *Store) Begin(ns uint32, update bool) *Txn {
 	}
 }
 
+// BeginRead starts a read-only snapshot transaction anchored at a single PD TSO timestamp.
+// Attaching it via WithTxn(ctx, rTxn) lets an entire GraphQL query (index lookup + row fetch
+// + nested edge traversals) share 1 TSO RPC with full Snapshot Isolation.
+func (s *Store) BeginRead(ns uint32) *Txn {
+	readTs := worker.State.GetTimestamp(true)
+	kvTxn := s.db.NewTransactionAt(readTs, false)
+	return &Txn{
+		store:   s,
+		kvTxn:   kvTxn,
+		ns:      ns,
+		isWrite: false,
+	}
+}
+
 // Commit commits all buffered writes in a single batched TiKV 1PC / AsyncCommit round-trip.
 func (t *Txn) Commit(ctx context.Context) error {
 	if t.committed || t.discarded {

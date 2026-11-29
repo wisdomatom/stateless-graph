@@ -1,0 +1,265 @@
+package native
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+
+	"github.com/pkg/errors"
+
+	"github.com/wisdomatom/stateless-graph/storage/flat"
+	"github.com/wisdomatom/stateless-graph/tok"
+	"github.com/wisdomatom/stateless-graph/types"
+	"github.com/wisdomatom/stateless-graph/x"
+)
+
+const defaultBackfillBatchSize = 256
+
+// BackfillFieldIndex idempotently builds secondary indexes (and UniqueKeys / HNSW entries)
+// for all historical rows of `typeName` for a newly indexed `field`.
+// It streams rows in bounded batches so TiKV transactions stay small and fast.
+func (s *Store) BackfillFieldIndex(ctx context.Context, ns uint32, typeName string, field CatalogField, batchSize int) (int64, error) {
+	if s == nil {
+		return 0, errors.New("native: store is nil")
+	}
+	if len(field.Tokenizers) == 0 {
+		return 0, nil
+	}
+	if batchSize <= 0 {
+		batchSize = defaultBackfillBatchSize
+	}
+
+	su := catalogFieldToPBSchemaUpdate(ns, field)
+	if su == nil {
+		return 0, errors.Errorf("native: invalid field definition %s", field.Predicate)
+	}
+	schemaType := types.TypeID(su.ValueType)
+	attrID := flat.PredicateToAttrID(field.Predicate)
+	fullAttr := x.NamespaceAttr(uint64(ns), field.Predicate)
+	typeID := flat.TypeNameToTypeID(typeName)
+	prefix := flat.NodeTypePrefix(0, ns, typeID)
+
+	var tokenizers []tok.Tokenizer
+	hasHNSW := false
+	for _, tname := range field.Tokenizers {
+		if tname == "hnsw" {
+			hasHNSW = true
+			continue
+		}
+		if tk, ok := tok.GetTokenizer(tname); ok {
+			tokenizers = append(tokenizers, tk)
+		}
+	}
+	if len(tokenizers) == 0 && !hasHNSW {
+		return 0, nil
+	}
+
+	type rowEntry struct {
+		uid uint64
+		raw []byte
+	}
+
+	var totalBackfilled int64
+	var lastUID uint64
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return totalBackfilled, err
+		}
+
+		// 1. Read a bounded page of packed Node Rows using a read-only snapshot.
+		rTxn, cleanup := s.readKVTxn(ctx)
+		seekKey := prefix
+		if lastUID > 0 {
+			seekKey = flat.EncodeNodeKey(0, ns, typeID, lastUID+1)
+		}
+		it := rTxn.NewIterator(x.KVIterOpts{
+			Prefix:         prefix,
+			PrefetchValues: !field.List && schemaType != types.VFloatID,
+			PrefetchSize:   batchSize,
+			KeyOnly:        field.List || schemaType == types.VFloatID,
+		})
+
+		batch := make([]rowEntry, 0, batchSize)
+		for it.Seek(seekKey); it.Valid() && len(batch) < batchSize; it.Next() {
+			k := it.Item().Key()
+			if len(k) != flat.NodeKeyLen || !bytes.HasPrefix(k, prefix) {
+				break
+			}
+			uid := binary.BigEndian.Uint64(k[11:19])
+			if lastUID > 0 && uid <= lastUID {
+				continue
+			}
+			var rawCopy []byte
+			if !field.List && schemaType != types.VFloatID {
+				val, err := it.Item().ValueCopy(nil)
+				if err == nil {
+					rawCopy = val
+				}
+			}
+			batch = append(batch, rowEntry{uid: uid, raw: rawCopy})
+			lastUID = uid
+		}
+		it.Close()
+		cleanup()
+
+		if len(batch) == 0 {
+			break
+		}
+
+		// 2. Write missing secondary index keys in a single batched write transaction.
+		wTxn := s.Begin(ns, true)
+		wroteAny := false
+		var batchIndexed int64
+
+		for _, entry := range batch {
+			shardID := flat.CalculateShardID(entry.uid, 0)
+
+			if !field.List && schemaType != types.VFloatID {
+				if len(entry.raw) == 0 {
+					continue
+				}
+				_, rowMap := flat.DecodeNodeRowWithVersion(entry.raw)
+				rf, exists := rowMap[attrID]
+				if !exists {
+					continue
+				}
+				sv, cerr := types.Convert(types.Val{Tid: types.TypeID(rf.ValType), Value: rf.ValBytes}, schemaType)
+				if cerr != nil {
+					continue
+				}
+				for _, tk := range tokenizers {
+					tokens, terr := tok.BuildTokens(sv.Value, tk)
+					if terr != nil {
+						wTxn.Discard()
+						return totalBackfilled, errors.Wrapf(terr, "backfill: tokenize %s uid=%d", field.Predicate, entry.uid)
+					}
+					for _, token := range tokens {
+						if err := s.engine.AddIndex(wTxn.kvTxn, shardID, ns, attrID, []byte(token), entry.uid); err != nil {
+							wTxn.Discard()
+							return totalBackfilled, err
+						}
+						if field.Unique && (tk.Identifier() == tok.IdentExact || tk.Identifier() == tok.IdentHash) {
+							var uidBuf [8]byte
+							binary.BigEndian.PutUint64(uidBuf[:], entry.uid)
+							if err := wTxn.kvTxn.Set(flat.EncodeUniqueKey(0, ns, attrID, []byte(token)), uidBuf[:]); err != nil {
+								wTxn.Discard()
+								return totalBackfilled, err
+							}
+						}
+						wroteAny = true
+					}
+				}
+				batchIndexed++
+			} else if field.List {
+				valTypes, valBytesList, serr := s.engine.ScanData(wTxn.kvTxn, shardID, ns, attrID, entry.uid)
+				if serr != nil || len(valBytesList) == 0 {
+					continue
+				}
+				for i, vb := range valBytesList {
+					sv, cerr := types.Convert(types.Val{Tid: types.TypeID(valTypes[i]), Value: vb}, schemaType)
+					if cerr != nil {
+						continue
+					}
+					for _, tk := range tokenizers {
+						tokens, terr := tok.BuildTokens(sv.Value, tk)
+						if terr != nil {
+							continue
+						}
+						for _, token := range tokens {
+							if err := s.engine.AddIndex(wTxn.kvTxn, shardID, ns, attrID, []byte(token), entry.uid); err != nil {
+								wTxn.Discard()
+								return totalBackfilled, err
+							}
+							wroteAny = true
+						}
+					}
+				}
+				batchIndexed++
+			} else if hasHNSW && schemaType == types.VFloatID {
+				_, valBytes, gerr := s.engine.GetData(wTxn.kvTxn, shardID, ns, attrID, entry.uid)
+				if gerr != nil || len(valBytes) == 0 {
+					continue
+				}
+				if err := wTxn.insertVectorHNSW(ctx, fullAttr, entry.uid, valBytes); err != nil {
+					wTxn.Discard()
+					return totalBackfilled, err
+				}
+				wroteAny = true
+				batchIndexed++
+			}
+		}
+
+		if wroteAny {
+			if err := wTxn.Commit(ctx); err != nil {
+				wTxn.Discard()
+				return totalBackfilled, errors.Wrapf(err, "backfill: commit batch for %s", field.Predicate)
+			}
+			totalBackfilled += batchIndexed
+			GlobalMetrics.BackfillRowsTotal.Add(batchIndexed)
+		} else {
+			wTxn.Discard()
+		}
+
+		if len(batch) < batchSize {
+			break
+		}
+	}
+
+	return totalBackfilled, nil
+}
+
+// AddIndexOnlineDDL executes the Google F1 / TiDB 3-stage Online DDL state machine
+// for newly indexed predicates on `updatedSchema`:
+//  1. Publish as `write_only` (live writes/deletes maintain index; queries skip it).
+//  2. Idempotently backfill all historical rows in bounded batches.
+//  3. Promote to `public` (emits CatalogDiff so all instances start serving the index).
+func (s *Store) AddIndexOnlineDDL(ctx context.Context, ns uint32, updatedSchema CatalogSchema, newIndexedPredicates []string) (int64, error) {
+	if len(newIndexedPredicates) == 0 {
+		_, err := s.PublishSchemas(ctx, ns, []CatalogSchema{updatedSchema})
+		return 0, err
+	}
+	targetSet := make(map[string]struct{}, len(newIndexedPredicates))
+	for _, p := range newIndexedPredicates {
+		targetSet[p] = struct{}{}
+	}
+
+	// Stage 1: write_only
+	stage1 := updatedSchema
+	stage1.Fields = make([]CatalogField, len(updatedSchema.Fields))
+	copy(stage1.Fields, updatedSchema.Fields)
+	var fieldsToBackfill []CatalogField
+	for i := range stage1.Fields {
+		if _, isNew := targetSet[stage1.Fields[i].Predicate]; isNew {
+			stage1.Fields[i].State = FieldStateWriteOnly
+			fieldsToBackfill = append(fieldsToBackfill, stage1.Fields[i])
+		}
+	}
+	if _, err := s.PublishSchemas(ctx, ns, []CatalogSchema{stage1}); err != nil {
+		return 0, errors.Wrap(err, "online ddl: publish write_only stage")
+	}
+
+	// Stage 2: idempotent historical backfill
+	var totalRows int64
+	for _, f := range fieldsToBackfill {
+		n, err := s.BackfillFieldIndex(ctx, ns, updatedSchema.TypeName, f, defaultBackfillBatchSize)
+		if err != nil {
+			return totalRows, errors.Wrapf(err, "online ddl: backfill %s", f.Predicate)
+		}
+		totalRows += n
+	}
+
+	// Stage 3: promote to public
+	stage3 := updatedSchema
+	stage3.Fields = make([]CatalogField, len(updatedSchema.Fields))
+	copy(stage3.Fields, updatedSchema.Fields)
+	for i := range stage3.Fields {
+		if _, isNew := targetSet[stage3.Fields[i].Predicate]; isNew {
+			stage3.Fields[i].State = FieldStatePublic
+		}
+	}
+	if _, err := s.PublishSchemas(ctx, ns, []CatalogSchema{stage3}); err != nil {
+		return totalRows, errors.Wrap(err, "online ddl: publish public stage")
+	}
+	return totalRows, nil
+}

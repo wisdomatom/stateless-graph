@@ -89,6 +89,7 @@ func (t *Txn) SetNodeRow(ctx context.Context, bctx *BatchWriteContext, typeName 
 
 	// Single TiKV KV write for the entire node's scalar fields + type membership + SchemaVer!
 	nodeKey := flat.EncodeNodeKey(shardID, t.ns, typeID, uid)
+	GlobalMetrics.NodeRowsWritten.Add(1)
 	return t.kvTxn.Set(nodeKey, flat.EncodeNodeRowWithVersion(DefaultCatalog().LocalVersion(t.ns), rowFields))
 }
 
@@ -109,6 +110,7 @@ func (t *Txn) UpdateNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 		if raw, verr := item.ValueCopy(nil); verr == nil && len(raw) > 0 {
 			rowVer, decoded := flat.DecodeNodeRowWithVersion(raw)
 			if rowVer > DefaultCatalog().LocalVersion(t.ns) {
+				GlobalMetrics.RowBarrierSyncs.Add(1)
 				if serr := DefaultCatalog().EnsureVersion(ctx, t.store, t.ns, rowVer); serr == nil {
 					bctx.Reset()
 				}
@@ -244,6 +246,7 @@ func (t *Txn) DeleteNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 			var rowVer uint64
 			rowVer, rowMap = flat.DecodeNodeRowWithVersion(raw)
 			if rowVer > DefaultCatalog().LocalVersion(t.ns) {
+				GlobalMetrics.RowBarrierSyncs.Add(1)
 				if serr := DefaultCatalog().EnsureVersion(ctx, t.store, t.ns, rowVer); serr == nil {
 					bctx.Reset()
 					syncedNewer = true
@@ -329,6 +332,7 @@ func (t *Txn) DeleteNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 	}
 
 	// Delete the packed Node Row KV itself.
+	GlobalMetrics.NodeRowsDeleted.Add(1)
 	_ = t.kvTxn.Delete(nodeKey)
 
 	// Delete outgoing & reverse edges.
