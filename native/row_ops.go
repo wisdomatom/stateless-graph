@@ -26,6 +26,7 @@ func isPackedRowAttr(meta *cachedSchemaMeta) bool {
 // ONE single Node Row KV (KeyTypeNode = 0x06: TypeID || UID), completely eliminating
 // per-field DataKeys and dgraph.type Data/Index keys.
 func (t *Txn) SetNodeRow(ctx context.Context, bctx *BatchWriteContext, typeName string, uid uint64, fields []ScalarField) error {
+	_ = DefaultCatalog().EnsureLease(ctx, t.store, t.ns)
 	shardID := flat.CalculateShardID(uid, 0)
 	typeID := flat.TypeNameToTypeID(typeName)
 	rowFields := make([]flat.RowField, 0, len(fields))
@@ -86,9 +87,9 @@ func (t *Txn) SetNodeRow(ctx context.Context, bctx *BatchWriteContext, typeName 
 		}
 	}
 
-	// Single TiKV KV write for the entire node's scalar fields + type membership!
+	// Single TiKV KV write for the entire node's scalar fields + type membership + SchemaVer!
 	nodeKey := flat.EncodeNodeKey(shardID, t.ns, typeID, uid)
-	return t.kvTxn.Set(nodeKey, flat.EncodeNodeRow(rowFields))
+	return t.kvTxn.Set(nodeKey, flat.EncodeNodeRowWithVersion(DefaultCatalog().LocalVersion(t.ns), rowFields))
 }
 
 // UpdateNodeRow updates scalar fields of an existing node using 1 Get(NodeKey) + 1 Set(NodeKey),
@@ -97,15 +98,22 @@ func (t *Txn) UpdateNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 	if len(fields) == 0 {
 		return nil
 	}
+	_ = DefaultCatalog().EnsureLease(ctx, t.store, t.ns)
 	shardID := flat.CalculateShardID(uid, 0)
 	typeID := flat.TypeNameToTypeID(typeName)
 	nodeKey := flat.EncodeNodeKey(shardID, t.ns, typeID, uid)
 
-	// 1 single Get to load all existing packed scalar fields!
+	// 1 single Get to load all existing packed scalar fields + row SchemaVer barrier!
 	rowMap := make(map[uint32]flat.RowField)
 	if item, err := t.kvTxn.Get(nodeKey); err == nil {
 		if raw, verr := item.ValueCopy(nil); verr == nil && len(raw) > 0 {
-			if decoded := flat.DecodeNodeRow(raw); decoded != nil {
+			rowVer, decoded := flat.DecodeNodeRowWithVersion(raw)
+			if rowVer > DefaultCatalog().LocalVersion(t.ns) {
+				if serr := DefaultCatalog().EnsureVersion(ctx, t.store, t.ns, rowVer); serr == nil {
+					bctx.Reset()
+				}
+			}
+			if decoded != nil {
 				rowMap = decoded
 			}
 		}
@@ -212,7 +220,7 @@ func (t *Txn) UpdateNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 		for _, rf := range rowMap {
 			outFields = append(outFields, rf)
 		}
-		if err := t.kvTxn.Set(nodeKey, flat.EncodeNodeRow(outFields)); err != nil {
+		if err := t.kvTxn.Set(nodeKey, flat.EncodeNodeRowWithVersion(DefaultCatalog().LocalVersion(t.ns), outFields)); err != nil {
 			return err
 		}
 	}
@@ -221,20 +229,59 @@ func (t *Txn) UpdateNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 
 // DeleteNodeRow deletes a node's packed row KV, all its secondary indexes, UniqueKeys,
 // external list/vector data, and outgoing/reverse edges.
+// If the row was written by a newer SchemaVersion than this instance knows about,
+// it synchronously pulls the missing CatalogDiffs before cleaning indexes so zero orphan indexes remain.
 func (t *Txn) DeleteNodeRow(ctx context.Context, bctx *BatchWriteContext, typeName string, uid uint64, scalarAttrs []string, edgeAttrs []string) error {
 	shardID := flat.CalculateShardID(uid, 0)
 	typeID := flat.TypeNameToTypeID(typeName)
 	nodeKey := flat.EncodeNodeKey(shardID, t.ns, typeID, uid)
 
-	// 1 single Get to fetch all packed fields for index & UniqueKey cleanup!
+	// 1 single Get to fetch all packed fields + row SchemaVer barrier!
 	var rowMap map[uint32]flat.RowField
+	var syncedNewer bool
 	if item, err := t.kvTxn.Get(nodeKey); err == nil {
 		if raw, verr := item.ValueCopy(nil); verr == nil && len(raw) > 0 {
-			rowMap = flat.DecodeNodeRow(raw)
+			var rowVer uint64
+			rowVer, rowMap = flat.DecodeNodeRowWithVersion(raw)
+			if rowVer > DefaultCatalog().LocalVersion(t.ns) {
+				if serr := DefaultCatalog().EnsureVersion(ctx, t.store, t.ns, rowVer); serr == nil {
+					bctx.Reset()
+					syncedNewer = true
+				}
+			}
 		}
 	}
 
-	for _, attr := range scalarAttrs {
+	// Merge any newly synced CatalogSchema fields unknown to a stale caller.
+	allScalarAttrs := scalarAttrs
+	allEdgeAttrs := edgeAttrs
+	if syncedNewer {
+		if catSchema, ok := DefaultCatalog().GetSchema(t.ns, typeID); ok {
+			scalarSet := make(map[string]struct{}, len(scalarAttrs))
+			for _, a := range scalarAttrs {
+				scalarSet[a] = struct{}{}
+			}
+			edgeSet := make(map[string]struct{}, len(edgeAttrs))
+			for _, a := range edgeAttrs {
+				edgeSet[a] = struct{}{}
+			}
+			for _, f := range catSchema.Fields {
+				if f.ValueType == "uid" {
+					if _, exists := edgeSet[f.Predicate]; !exists {
+						allEdgeAttrs = append(allEdgeAttrs, f.Predicate)
+						edgeSet[f.Predicate] = struct{}{}
+					}
+				} else {
+					if _, exists := scalarSet[f.Predicate]; !exists {
+						allScalarAttrs = append(allScalarAttrs, f.Predicate)
+						scalarSet[f.Predicate] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+
+	for _, attr := range allScalarAttrs {
 		if attr == "dgraph.type" {
 			continue
 		}
@@ -285,7 +332,7 @@ func (t *Txn) DeleteNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 	_ = t.kvTxn.Delete(nodeKey)
 
 	// Delete outgoing & reverse edges.
-	for _, attr := range edgeAttrs {
+	for _, attr := range allEdgeAttrs {
 		meta, err := bctx.getMeta(ctx, attr)
 		if err != nil {
 			continue

@@ -143,6 +143,13 @@ func NewBatchWriteContext(ns uint32) *BatchWriteContext {
 	}
 }
 
+// Reset clears the local predicate metadata cache (called after a mid-operation SchemaVer sync).
+func (b *BatchWriteContext) Reset() {
+	for k := range b.cache {
+		delete(b.cache, k)
+	}
+}
+
 func (b *BatchWriteContext) getMeta(ctx context.Context, rawAttr string) (*cachedSchemaMeta, error) {
 	if m, ok := b.cache[rawAttr]; ok {
 		return m, nil
