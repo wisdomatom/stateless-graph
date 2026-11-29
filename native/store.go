@@ -49,6 +49,7 @@ type Txn struct {
 	store     *Store
 	kvTxn     x.KVTxn
 	ns        uint32
+	readTs    uint64
 	isWrite   bool
 	committed bool
 	discarded bool
@@ -105,8 +106,17 @@ func (s *Store) BeginRead(ns uint32) *Txn {
 		store:   s,
 		kvTxn:   kvTxn,
 		ns:      ns,
+		readTs:  readTs,
 		isWrite: false,
 	}
+}
+
+// readTimestamp returns the active shared snapshot readTs from ctx, or allocates a fresh TSO.
+func (s *Store) readTimestamp(ctx context.Context) uint64 {
+	if shared := TxnFromContext(ctx); shared != nil && shared.readTs > 0 {
+		return shared.readTs
+	}
+	return worker.State.GetTimestamp(true)
 }
 
 // Commit commits all buffered writes in a single batched TiKV 1PC / AsyncCommit round-trip.

@@ -15,7 +15,6 @@ import (
 	"github.com/wisdomatom/stateless-graph/storage/flat"
 	"github.com/wisdomatom/stateless-graph/tok"
 	"github.com/wisdomatom/stateless-graph/types"
-	"github.com/wisdomatom/stateless-graph/worker"
 	"github.com/wisdomatom/stateless-graph/x"
 )
 
@@ -216,7 +215,7 @@ func (s *Store) LookupIndexTokens(ctx context.Context, ns uint32, rawAttr string
 		return nil, err
 	}
 
-	readTs := worker.State.GetTimestamp(true)
+	readTs := s.readTimestamp(ctx)
 	attrID := flat.PredicateToAttrID(rawAttr)
 	lists := make([]*pb.List, len(tokens))
 

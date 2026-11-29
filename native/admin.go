@@ -46,30 +46,17 @@ func (s *Store) GetSchema(ctx context.Context, ns uint32) ([]SchemaPredicate, er
 	return out, nil
 }
 
-// AlterSchema parses a schema definition string and applies it directly via worker.MutateOverNetwork.
-func (s *Store) AlterSchema(ctx context.Context, ns uint32, schemaStr string) error {
-	res, err := schema.ParseWithNamespace(schemaStr, uint64(ns))
-	if err != nil {
-		return err
-	}
-	m := &pb.Mutations{
-		StartTs: worker.State.GetTimestamp(false),
-		Schema:  res.Preds,
-		Types:   res.Types,
-	}
-	if _, err := worker.MutateOverNetwork(ctx, m); err != nil {
-		return err
-	}
-	return worker.WaitForIndexing(ctx, true)
-}
-
-// DropAll drops all data and schema directly via worker.MutateOverNetwork.
+// DropAll drops all data and schema directly via worker.MutateOverNetwork
+// and resets the local Active Catalog cache.
 func (s *Store) DropAll(ctx context.Context) error {
 	m := &pb.Mutations{
 		StartTs: worker.State.GetTimestamp(false),
 		DropOp:  pb.Mutations_ALL,
 	}
 	_, err := worker.MutateOverNetwork(ctx, m)
+	if err == nil {
+		DefaultCatalog().ResetLocalForTest(0, 0)
+	}
 	return err
 }
 

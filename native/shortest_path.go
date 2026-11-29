@@ -13,7 +13,6 @@ import (
 	"github.com/wisdomatom/stateless-graph/protos/pb"
 	"github.com/wisdomatom/stateless-graph/storage/flat"
 	"github.com/wisdomatom/stateless-graph/types/facets"
-	"github.com/wisdomatom/stateless-graph/worker"
 )
 
 // PathStep represents a single directed edge hop in a shortest path.
@@ -141,7 +140,7 @@ func (s *Store) KShortestPaths(ctx context.Context, ns uint32, opts ShortestPath
 		return []*PathResult{{UIDs: []uint64{opts.FromUID}, Weight: 0}}, nil
 	}
 
-	readTs := worker.State.GetTimestamp(true)
+	readTs := s.readTimestamp(ctx)
 	rTxn := s.db.NewTransactionAt(readTs, false)
 	defer rTxn.Discard()
 
@@ -299,7 +298,7 @@ func (s *Store) GetNodeTypes(ctx context.Context, ns uint32, uids []uint64) (map
 	if len(uids) == 0 {
 		return out, nil
 	}
-	readTs := worker.State.GetTimestamp(true)
+	readTs := s.readTimestamp(ctx)
 	rTxn := s.db.NewTransactionAt(readTs, false)
 	defer rTxn.Discard()
 

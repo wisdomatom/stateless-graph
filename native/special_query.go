@@ -132,7 +132,7 @@ func (s *Store) LookupIndexGeo(ctx context.Context, ns uint32, rawAttr string, f
 	}
 	tok.EncodeGeoTokens(tokens)
 
-	readTs := worker.State.GetTimestamp(true)
+	readTs := s.readTimestamp(ctx)
 	rTxn := s.db.NewTransactionAt(readTs, false)
 	defer rTxn.Discard()
 
@@ -191,7 +191,7 @@ func (s *Store) LookupIndexVector(ctx context.Context, ns uint32, rawAttr string
 	if err != nil || len(specs) == 0 {
 		return nil, err
 	}
-	readTs := worker.State.GetTimestamp(true)
+	readTs := s.readTimestamp(ctx)
 	viCache := worker.NewFlatViCache(readTs)
 	qc := hnsw.NewQueryCache(viCache, readTs)
 
@@ -370,7 +370,7 @@ func (s *Store) ScanEdgeSourcesMatchingTargets(ctx context.Context, ns uint32, r
 	if len(targets) == 0 {
 		return nil, nil
 	}
-	readTs := worker.State.GetTimestamp(true)
+	readTs := s.readTimestamp(ctx)
 	rTxn := s.db.NewTransactionAt(readTs, false)
 	defer rTxn.Discard()
 
@@ -409,7 +409,7 @@ func (s *Store) CheckPassword(ctx context.Context, ns uint32, rawAttr string, ca
 	if len(candidateUIDs) == 0 {
 		return nil, nil
 	}
-	readTs := worker.State.GetTimestamp(true)
+	readTs := s.readTimestamp(ctx)
 	attrID := flat.PredicateToAttrID(rawAttr)
 	vals, present, err := s.batchGetSingleAttrFromRow(ctx, ns, rawAttr, attrID, candidateUIDs, readTs)
 	if err != nil {

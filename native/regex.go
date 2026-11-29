@@ -16,7 +16,6 @@ import (
 	"github.com/wisdomatom/stateless-graph/storage/flat"
 	"github.com/wisdomatom/stateless-graph/tok"
 	"github.com/wisdomatom/stateless-graph/types"
-	"github.com/wisdomatom/stateless-graph/worker"
 	"github.com/wisdomatom/stateless-graph/x"
 )
 
@@ -46,7 +45,7 @@ func (s *Store) LookupIndexRegex(ctx context.Context, ns uint32, rawAttr string,
 	folded := foldRegexSyntax(re.Syntax)
 	q := cindex.RegexpQuery(folded)
 
-	readTs := worker.State.GetTimestamp(true)
+	readTs := s.readTimestamp(ctx)
 	attrID := flat.PredicateToAttrID(rawAttr)
 
 	candidates, err := s.evalTrigramQuery(ctx, ns, attrID, readTs, q)
