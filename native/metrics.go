@@ -13,6 +13,8 @@ type EngineMetrics struct {
 	BackfillRowsTotal     atomic.Int64
 	NodeRowsWritten       atomic.Int64
 	NodeRowsDeleted       atomic.Int64
+	CompositeScansTotal   atomic.Int64
+	CoveringScansTotal    atomic.Int64
 }
 
 // GlobalMetrics is the process-wide metrics singleton.
@@ -29,5 +31,7 @@ func (m *EngineMetrics) Snapshot() map[string]int64 {
 		"backfill_rows_total":      m.BackfillRowsTotal.Load(),
 		"node_rows_written":        m.NodeRowsWritten.Load(),
 		"node_rows_deleted":        m.NodeRowsDeleted.Load(),
+		"composite_scans_total":    m.CompositeScansTotal.Load(),
+		"covering_scans_total":     m.CoveringScansTotal.Load(),
 	}
 }

@@ -87,6 +87,19 @@ func (t *Txn) SetNodeRow(ctx context.Context, bctx *BatchWriteContext, typeName 
 		}
 	}
 
+	// Maintain composite indexes (if any declared on this type in Active Catalog).
+	if len(rowFields) > 0 {
+		if catSchema, ok := DefaultCatalog().GetSchema(t.ns, typeID); ok && len(catSchema.CompositeIndexes) > 0 {
+			rm := make(map[uint32]flat.RowField, len(rowFields))
+			for _, rf := range rowFields {
+				rm[rf.AttrID] = rf
+			}
+			if err := writeCompositeIndexes(ctx, t, shardID, typeName, typeID, uid, rm); err != nil {
+				return err
+			}
+		}
+	}
+
 	// Single TiKV KV write for the entire node's scalar fields + type membership + SchemaVer!
 	nodeKey := flat.EncodeNodeKey(shardID, t.ns, typeID, uid)
 	GlobalMetrics.NodeRowsWritten.Add(1)
@@ -118,6 +131,15 @@ func (t *Txn) UpdateNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 			if decoded != nil {
 				rowMap = decoded
 			}
+		}
+	}
+
+	// Snapshot old rowMap before mutation if composite indexes exist on this type.
+	var oldRowSnapshot map[uint32]flat.RowField
+	if catSchema, ok := DefaultCatalog().GetSchema(t.ns, typeID); ok && len(catSchema.CompositeIndexes) > 0 {
+		oldRowSnapshot = make(map[uint32]flat.RowField, len(rowMap))
+		for k, v := range rowMap {
+			oldRowSnapshot[k] = v
 		}
 	}
 
@@ -218,6 +240,11 @@ func (t *Txn) UpdateNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 	}
 
 	if rowModified {
+		if oldRowSnapshot != nil {
+			if err := updateCompositeIndexes(ctx, t, shardID, typeName, typeID, uid, oldRowSnapshot, rowMap); err != nil {
+				return err
+			}
+		}
 		outFields := make([]flat.RowField, 0, len(rowMap))
 		for _, rf := range rowMap {
 			outFields = append(outFields, rf)
@@ -330,6 +357,9 @@ func (t *Txn) DeleteNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 			_ = t.store.engine.DeleteData(t.kvTxn, shardID, t.ns, meta.attrID, uid)
 		}
 	}
+
+	// Delete composite indexes (using freshly synced Active Catalog if Row SchemaVer barrier fired).
+	deleteCompositeIndexes(ctx, t, shardID, typeName, typeID, uid, rowMap)
 
 	// Delete the packed Node Row KV itself.
 	GlobalMetrics.NodeRowsDeleted.Add(1)

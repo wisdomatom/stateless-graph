@@ -49,15 +49,25 @@ type CatalogField struct {
 	State        CatalogFieldState `json:"state,omitempty"`
 }
 
+// CatalogCompositeIndex defines a multi-column order-preserving composite index
+// (reusing KeyTypeIndex via a deterministic virtual CompositeAttrID).
+type CatalogCompositeIndex struct {
+	Name   string            `json:"name"`
+	Fields []string          `json:"fields"`
+	Unique bool              `json:"unique,omitempty"`
+	State  CatalogFieldState `json:"state,omitempty"`
+}
+
 // CatalogSchema is the per-schema descriptor stored as its own independent KV
 // under `__catalog.schema.<TypeID>` (O(1) per schema, scales to 1M+ schemas).
 type CatalogSchema struct {
-	TypeName    string          `json:"typeName"`
-	TypeID      uint32          `json:"typeID"`
-	Version     uint64          `json:"version"`
-	IsInterface bool            `json:"isInterface,omitempty"`
-	Fields      []CatalogField  `json:"fields"`
-	GraphQLJSON json.RawMessage `json:"graphqlJson,omitempty"`
+	TypeName         string                  `json:"typeName"`
+	TypeID           uint32                  `json:"typeID"`
+	Version          uint64                  `json:"version"`
+	IsInterface      bool                    `json:"isInterface,omitempty"`
+	Fields           []CatalogField          `json:"fields"`
+	CompositeIndexes []CatalogCompositeIndex `json:"compositeIndexes,omitempty"`
+	GraphQLJSON      json.RawMessage         `json:"graphqlJson,omitempty"`
 }
 
 // CatalogDiff is a tiny incremental change log entry stored under `__catalog.diff.<ver>`.
