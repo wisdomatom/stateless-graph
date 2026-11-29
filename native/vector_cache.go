@@ -2,34 +2,44 @@ package native
 
 import (
 	"sync"
+	"time"
 
 	"github.com/dgryski/go-farm"
 	"github.com/wisdomatom/stateless-graph/tok/index"
 )
 
 const (
-	vecCacheShards         = 64
-	vecCacheMaxPerShard    = 2048 // 64 * 2048 = 131,072 cached HNSW nodes/vectors in RAM
+	vecCacheShards      = 64
+	vecCacheMaxPerShard = 2048 // 64 * 2048 = 131,072 cached HNSW nodes/vectors in RAM
+	// DefaultVectorCacheTTL bounds cross-instance staleness in multi-instance deployments
+	// with zero extra TiKV RPCs on the hot path (local writes still invalidate immediately).
+	DefaultVectorCacheTTL = 5 * time.Second
 )
+
+type vecCacheEntry struct {
+	val      []byte
+	expireAt int64 // unix nanos
+}
 
 type vecCacheShard struct {
 	mu      sync.RWMutex
-	entries map[string][]byte
+	entries map[string]vecCacheEntry
 	order   []string
 }
 
-// SharedVectorCache is a process-wide, 64-shard striped in-memory cache wrapping
+// SharedVectorCache is a process-wide, 64-shard striped TTL-bounded in-memory cache wrapping
 // FlatViCache so HNSW graph hops hit local RAM (<100ns) instead of TiKV network RPCs.
 type SharedVectorCache struct {
+	ttl    time.Duration
 	shards [vecCacheShards]vecCacheShard
 }
 
-var defaultVectorCache = newSharedVectorCache()
+var defaultVectorCache = newSharedVectorCache(DefaultVectorCacheTTL)
 
-func newSharedVectorCache() *SharedVectorCache {
-	c := &SharedVectorCache{}
+func newSharedVectorCache(ttl time.Duration) *SharedVectorCache {
+	c := &SharedVectorCache{ttl: ttl}
 	for i := range c.shards {
-		c.shards[i].entries = make(map[string][]byte, 64)
+		c.shards[i].entries = make(map[string]vecCacheEntry, 64)
 	}
 	return c
 }
@@ -45,10 +55,14 @@ func (c *SharedVectorCache) shardFor(key []byte) *vecCacheShard {
 
 func (c *SharedVectorCache) get(key []byte) ([]byte, bool) {
 	sh := c.shardFor(key)
+	now := time.Now().UnixNano()
 	sh.mu.RLock()
-	val, ok := sh.entries[string(key)]
+	ent, ok := sh.entries[string(key)]
 	sh.mu.RUnlock()
-	return val, ok
+	if !ok || (ent.expireAt > 0 && now >= ent.expireAt) {
+		return nil, false
+	}
+	return ent.val, true
 }
 
 func (c *SharedVectorCache) put(key []byte, val []byte) {
@@ -56,6 +70,10 @@ func (c *SharedVectorCache) put(key []byte, val []byte) {
 	kStr := string(key)
 	cp := make([]byte, len(val))
 	copy(cp, val)
+	var exp int64
+	if c.ttl > 0 {
+		exp = time.Now().Add(c.ttl).UnixNano()
+	}
 
 	sh.mu.Lock()
 	if _, exists := sh.entries[kStr]; !exists {
@@ -66,7 +84,7 @@ func (c *SharedVectorCache) put(key []byte, val []byte) {
 		}
 		sh.order = append(sh.order, kStr)
 	}
-	sh.entries[kStr] = cp
+	sh.entries[kStr] = vecCacheEntry{val: cp, expireAt: exp}
 	sh.mu.Unlock()
 }
 
@@ -76,7 +94,7 @@ func (c *SharedVectorCache) InvalidateAll() {
 		sh := &c.shards[i]
 		sh.mu.Lock()
 		if len(sh.entries) > 0 {
-			sh.entries = make(map[string][]byte, 64)
+			sh.entries = make(map[string]vecCacheEntry, 64)
 			sh.order = sh.order[:0]
 		}
 		sh.mu.Unlock()

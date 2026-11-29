@@ -3,11 +3,14 @@ package native
 import (
 	"container/heap"
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dgraph-io/dgo/v250/protos/api"
@@ -20,7 +23,15 @@ import (
 	"github.com/wisdomatom/stateless-graph/x"
 )
 
-const spConcurrentWorkers = 16
+const (
+	spConcurrentWorkers    = 16
+	DefaultMaxVisitedNodes = 100_000
+	DefaultMaxScannedEdges = 500_000
+)
+
+// ErrShortestPathBudgetExceeded is returned when a graph traversal hits the
+// supernode circuit-breaker budget (MaxVisitedNodes or MaxScannedEdges).
+var ErrShortestPathBudgetExceeded = errors.New("native: shortest path budget exceeded (supernode circuit breaker)")
 
 // PathStep represents a single directed edge hop in a shortest path.
 type PathStep struct {
@@ -47,9 +58,11 @@ type ShortestPathOptions struct {
 	MinWeight   float64
 	MaxWeight   float64
 	WeightFacet string
-	NeedFacets  bool
-	MaxDepth    int
-	EdgeFilter  func(predicate string, fMap map[string]any) bool
+	NeedFacets      bool
+	MaxDepth        int
+	MaxVisitedNodes int
+	MaxScannedEdges int
+	EdgeFilter      func(predicate string, fMap map[string]any) bool
 }
 
 type pathState struct {
@@ -90,6 +103,18 @@ func (h *pathResultHeap) Pop() any {
 	item := old[n-1]
 	*h = old[:n-1]
 	return item
+}
+
+// EncodeFloatFacet encodes a single float64 edge facet for SetEdge.
+func EncodeFloatFacet(key string, val float64) []byte {
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], math.Float64bits(val))
+	raw, _ := proto.Marshal(&pb.Facets{
+		Facets: []*api.Facet{
+			{Key: key, Value: buf[:], ValType: api.Facet_FLOAT},
+		},
+	})
+	return raw
 }
 
 // DecodeFacetValue decodes a single protobuf Facet into a Go value.
@@ -178,8 +203,31 @@ func (s *Store) KShortestPaths(ctx context.Context, ns uint32, opts ShortestPath
 	if opts.MaxDepth <= 0 {
 		opts.MaxDepth = 32
 	}
+	maxVisited := opts.MaxVisitedNodes
+	if maxVisited <= 0 {
+		maxVisited = DefaultMaxVisitedNodes
+	}
+	maxEdges := opts.MaxScannedEdges
+	if maxEdges <= 0 {
+		maxEdges = DefaultMaxScannedEdges
+	}
 	if opts.FromUID == opts.ToUID {
 		return []*PathResult{{UIDs: []uint64{opts.FromUID}, Weight: 0}}, nil
+	}
+
+	var visitedNodes atomic.Int64
+	var scannedEdges atomic.Int64
+	checkNodeBudget := func(delta int64) error {
+		if visitedNodes.Add(delta) > int64(maxVisited) {
+			return ErrShortestPathBudgetExceeded
+		}
+		return nil
+	}
+	checkEdgeBudget := func(delta int64) error {
+		if scannedEdges.Add(delta) > int64(maxEdges) {
+			return ErrShortestPathBudgetExceeded
+		}
+		return nil
 	}
 
 	readTs := s.readTimestamp(ctx)
@@ -236,6 +284,14 @@ func (s *Store) KShortestPaths(ctx context.Context, ns uint32, opts ShortestPath
 					if ctx.Err() != nil {
 						return
 					}
+					if berr := checkNodeBudget(1); berr != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = berr
+						}
+						errMu.Unlock()
+						return
+					}
 					shardID := flat.CalculateShardID(u, 0)
 					var out []cachedEdge
 					for idx, attrID := range attrIDs {
@@ -256,6 +312,15 @@ func (s *Store) KShortestPaths(ctx context.Context, ns uint32, opts ShortestPath
 							return
 						}
 						for it.Next() {
+							if berr := checkEdgeBudget(1); berr != nil {
+								it.Close()
+								errMu.Lock()
+								if firstErr == nil {
+									firstErr = berr
+								}
+								errMu.Unlock()
+								return
+							}
 							entry := it.Entry()
 							var fMap map[string]any
 							wgt := 1.0
@@ -328,11 +393,25 @@ func (s *Store) KShortestPaths(ctx context.Context, ns uint32, opts ShortestPath
 					if ctx.Err() != nil {
 						return
 					}
+					if berr := checkNodeBudget(1); berr != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = berr
+						}
+						errMu.Unlock()
+						return
+					}
 					shardID := flat.CalculateShardID(u, 0)
 					var inEdges []cachedEdge
 					for idx, attrID := range attrIDs {
 						pred := opts.EdgeAttrs[idx]
-						it, err := s.engine.ScanInEdgesKeyOnly(rTxn, shardID, ns, attrID, u, 0)
+						var it flat.EdgeIterator
+						var err error
+						if needFacets {
+							it, err = s.engine.ScanInEdgesFrom(rTxn, shardID, ns, attrID, u, 0)
+						} else {
+							it, err = s.engine.ScanInEdgesKeyOnly(rTxn, shardID, ns, attrID, u, 0)
+						}
 						if err != nil {
 							errMu.Lock()
 							if firstErr == nil {
@@ -342,12 +421,36 @@ func (s *Store) KShortestPaths(ctx context.Context, ns uint32, opts ShortestPath
 							return
 						}
 						for it.Next() {
+							if berr := checkEdgeBudget(1); berr != nil {
+								it.Close()
+								errMu.Lock()
+								if firstErr == nil {
+									firstErr = berr
+								}
+								errMu.Unlock()
+								return
+							}
 							entry := it.Entry()
+							var fMap map[string]any
+							wgt := 1.0
+							if needFacets {
+								fMap = decodeProtoFacets(entry.Facets)
+								if opts.EdgeFilter != nil && !opts.EdgeFilter(pred, fMap) {
+									continue
+								}
+								var ok bool
+								wgt, ok = extractFacetWeight(fMap, opts.WeightFacet)
+								if !ok || wgt < 0 || math.IsNaN(wgt) {
+									continue
+								}
+							} else {
+								fMap = map[string]any{}
+							}
 							inEdges = append(inEdges, cachedEdge{
 								toUID:     entry.ToUID, // FromUID of the original forward edge
 								predicate: pred,
-								facets:    map[string]any{},
-								weight:    1.0,
+								facets:    fMap,
+								weight:    wgt,
 							})
 						}
 						it.Close()
@@ -378,6 +481,22 @@ func (s *Store) KShortestPaths(ctx context.Context, ns uint32, opts ShortestPath
 		return edges, nil
 	}
 
+	getRevNeighbors := func(u uint64) ([]cachedEdge, error) {
+		adjMu.RLock()
+		edges, ok := revAdjCache[u]
+		adjMu.RUnlock()
+		if ok {
+			return edges, nil
+		}
+		if err := batchFetchRev([]uint64{u}); err != nil {
+			return nil, err
+		}
+		adjMu.RLock()
+		edges = revAdjCache[u]
+		adjMu.RUnlock()
+		return edges, nil
+	}
+
 	// Fast Path 1: Unweighted single shortest path -> Bidirectional Concurrent BFS (or Batched Forward BFS).
 	if opts.NumPaths == 1 && !needFacets && opts.MinWeight == 0 {
 		maxHops := opts.MaxDepth
@@ -392,6 +511,15 @@ func (s *Store) KShortestPaths(ctx context.Context, ns uint32, opts ShortestPath
 			return []*PathResult{res}, nil
 		}
 		res, err := runBatchedForwardBFS(ctx, opts.FromUID, opts.ToUID, maxHops, batchFetchOut, &adjMu, adjCache)
+		if err != nil || res == nil {
+			return nil, err
+		}
+		return []*PathResult{res}, nil
+	}
+
+	// Fast Path 1b: Weighted / Facet-filtered single shortest path with reverse indexes -> Bidirectional Dijkstra!
+	if opts.NumPaths == 1 && needFacets && opts.MinWeight == 0 && allReversed {
+		res, err := runBidirectionalDijkstra(ctx, opts.FromUID, opts.ToUID, opts.MaxDepth, opts.MaxWeight, getNeighbors, getRevNeighbors)
 		if err != nil || res == nil {
 			return nil, err
 		}
@@ -631,6 +759,187 @@ func (s *Store) KShortestPaths(ctx context.Context, ns uint32, opts ShortestPath
 		}
 	}
 	return results, nil
+}
+
+type biDijkEntry struct {
+	uid   uint64
+	dist  float64
+	depth int
+}
+
+type biDijkHeap []biDijkEntry
+
+func (h biDijkHeap) Len() int           { return len(h) }
+func (h biDijkHeap) Less(i, j int) bool { return h[i].dist < h[j].dist }
+func (h biDijkHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *biDijkHeap) Push(x any)        { *h = append(*h, x.(biDijkEntry)) }
+func (h *biDijkHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
+}
+
+type biDijkPrev struct {
+	uid       uint64
+	predicate string
+	weight    float64
+	facets    map[string]any
+}
+
+// runBidirectionalDijkstra executes optimal two-sided Dijkstra using KeyTypeEdge + KeyTypeReverse
+// (both carrying facets/weights), reducing search space from O(b^d) to O(2*b^(d/2)).
+func runBidirectionalDijkstra(
+	ctx context.Context,
+	fromUID, toUID uint64,
+	maxDepth int,
+	maxWeight float64,
+	getOut func(uint64) ([]cachedEdge, error),
+	getIn func(uint64) ([]cachedEdge, error),
+) (*PathResult, error) {
+	fwdDist := map[uint64]float64{fromUID: 0}
+	bwdDist := map[uint64]float64{toUID: 0}
+	fwdDepth := map[uint64]int{fromUID: 0}
+	bwdDepth := map[uint64]int{toUID: 0}
+	fwdPrev := map[uint64]biDijkPrev{}
+	bwdPrev := map[uint64]biDijkPrev{}
+	fwdSettled := map[uint64]bool{}
+	bwdSettled := map[uint64]bool{}
+
+	fwdPQ := &biDijkHeap{{uid: fromUID, dist: 0, depth: 0}}
+	bwdPQ := &biDijkHeap{{uid: toUID, dist: 0, depth: 0}}
+	heap.Init(fwdPQ)
+	heap.Init(bwdPQ)
+
+	bestDist := math.Inf(1)
+	if maxWeight > 0 {
+		bestDist = maxWeight + 1e-12
+	}
+	var bestMeet uint64
+	found := false
+
+	for fwdPQ.Len() > 0 && bwdPQ.Len() > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if found && (*fwdPQ)[0].dist+(*bwdPQ)[0].dist >= bestDist {
+			break
+		}
+		if maxWeight > 0 && (*fwdPQ)[0].dist+(*bwdPQ)[0].dist > maxWeight {
+			break
+		}
+
+		// Expand whichever frontier has the smaller minimum distance.
+		if (*fwdPQ)[0].dist <= (*bwdPQ)[0].dist {
+			cur := heap.Pop(fwdPQ).(biDijkEntry)
+			if fwdSettled[cur.uid] || cur.dist > fwdDist[cur.uid] {
+				continue
+			}
+			fwdSettled[cur.uid] = true
+			if cur.depth >= maxDepth {
+				continue
+			}
+			edges, err := getOut(cur.uid)
+			if err != nil {
+				return nil, err
+			}
+			for _, e := range edges {
+				nd := cur.dist + e.weight
+				if maxWeight > 0 && nd > maxWeight {
+					continue
+				}
+				if prev, ok := fwdDist[e.toUID]; !ok || nd < prev {
+					fwdDist[e.toUID] = nd
+					fwdDepth[e.toUID] = cur.depth + 1
+					fwdPrev[e.toUID] = biDijkPrev{uid: cur.uid, predicate: e.predicate, weight: e.weight, facets: e.facets}
+					heap.Push(fwdPQ, biDijkEntry{uid: e.toUID, dist: nd, depth: cur.depth + 1})
+					if bd, okB := bwdDist[e.toUID]; okB && cur.depth+1+bwdDepth[e.toUID] <= maxDepth {
+						total := nd + bd
+						if (maxWeight <= 0 || total <= maxWeight) && total < bestDist {
+							bestDist = total
+							bestMeet = e.toUID
+							found = true
+						}
+					}
+				}
+			}
+		} else {
+			cur := heap.Pop(bwdPQ).(biDijkEntry)
+			if bwdSettled[cur.uid] || cur.dist > bwdDist[cur.uid] {
+				continue
+			}
+			bwdSettled[cur.uid] = true
+			if cur.depth >= maxDepth {
+				continue
+			}
+			edges, err := getIn(cur.uid)
+			if err != nil {
+				return nil, err
+			}
+			for _, e := range edges {
+				nd := cur.dist + e.weight
+				if maxWeight > 0 && nd > maxWeight {
+					continue
+				}
+				if prev, ok := bwdDist[e.toUID]; !ok || nd < prev {
+					bwdDist[e.toUID] = nd
+					bwdDepth[e.toUID] = cur.depth + 1
+					bwdPrev[e.toUID] = biDijkPrev{uid: cur.uid, predicate: e.predicate, weight: e.weight, facets: e.facets}
+					heap.Push(bwdPQ, biDijkEntry{uid: e.toUID, dist: nd, depth: cur.depth + 1})
+					if fd, okF := fwdDist[e.toUID]; okF && cur.depth+1+fwdDepth[e.toUID] <= maxDepth {
+						total := fd + nd
+						if (maxWeight <= 0 || total <= maxWeight) && total < bestDist {
+							bestDist = total
+							bestMeet = e.toUID
+							found = true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if !found {
+		return nil, nil
+	}
+
+	var leftSteps []PathStep
+	for cur := bestMeet; cur != fromUID; {
+		p := fwdPrev[cur]
+		leftSteps = append(leftSteps, PathStep{
+			FromUID:   p.uid,
+			ToUID:     cur,
+			Predicate: p.predicate,
+			Weight:    p.weight,
+			Facets:    p.facets,
+		})
+		cur = p.uid
+	}
+	for i, j := 0, len(leftSteps)-1; i < j; i, j = i+1, j-1 {
+		leftSteps[i], leftSteps[j] = leftSteps[j], leftSteps[i]
+	}
+
+	var rightSteps []PathStep
+	for cur := bestMeet; cur != toUID; {
+		p := bwdPrev[cur]
+		rightSteps = append(rightSteps, PathStep{
+			FromUID:   cur,
+			ToUID:     p.uid,
+			Predicate: p.predicate,
+			Weight:    p.weight,
+			Facets:    p.facets,
+		})
+		cur = p.uid
+	}
+
+	steps := append(leftSteps, rightSteps...)
+	uids := make([]uint64, 0, len(steps)+1)
+	uids = append(uids, fromUID)
+	for _, st := range steps {
+		uids = append(uids, st.ToUID)
+	}
+	return &PathResult{UIDs: uids, Steps: steps, Weight: bestDist}, nil
 }
 
 type bfsParent struct {
