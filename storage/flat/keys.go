@@ -22,12 +22,14 @@ const (
 	KeyTypeReverse byte = 0x03 // 反向关系边 (Reverse Edge)
 	KeyTypeIndex   byte = 0x04 // 二级索引项 (Secondary Index)
 	KeyTypeUnique  byte = 0x05 // 唯一索引项 (Unique Index: 不含 UID，支持 1 次 BatchGet 批量查重与 TiKV 行锁互斥)
+	KeyTypeNode    byte = 0x06 // 节点行打包数据 (Node Row-Packing: 同节点全部标量字段打包存储)
 )
 
 const (
 	// 固定长度常量
 	HeaderLen      = 7  // ShardID(2B) + Namespace(4B) + KeyType(1B)
 	DataKeyLen     = 19 // Header(7B) + AttrID(4B) + SubjectUID(8B)
+	NodeKeyLen     = 19 // Header(7B) + TypeID(4B) + SubjectUID(8B)
 	ListDataKeyLen = 27 // Header(7B) + AttrID(4B) + SubjectUID(8B) + ItemHash(8B)
 	EdgeKeyLen     = 27 // Header(7B) + AttrID(4B) + SubjectUID(8B) + ObjectUID(8B)
 )
@@ -103,6 +105,30 @@ func PredicatePrefixes(shardID uint16, ns uint32, attrID uint32) [][]byte {
 		prefixes[i] = buf
 	}
 	return prefixes
+}
+
+// TypeNameToTypeID 将 Schema 类型名确定性地映射为 32 位 TypeID
+func TypeNameToTypeID(typeName string) uint32 {
+	return farm.Fingerprint32([]byte(typeName))
+}
+
+// EncodeNodeKey 编码节点行打包键 (19 字节)
+// 格式: ShardID(2B) || Namespace(4B) || 0x06 || TypeID(4B) || SubjectUID(8B)
+func EncodeNodeKey(shardID uint16, ns uint32, typeID uint32, uid uint64) []byte {
+	buf := make([]byte, NodeKeyLen)
+	writeHeader(buf, shardID, ns, KeyTypeNode)
+	binary.BigEndian.PutUint32(buf[7:11], typeID)
+	binary.BigEndian.PutUint64(buf[11:19], uid)
+	return buf
+}
+
+// NodeTypePrefix 构造扫描指定类型全部节点行键的前缀 (11 字节)
+// 格式: ShardID(2B) || Namespace(4B) || 0x06 || TypeID(4B)
+func NodeTypePrefix(shardID uint16, ns uint32, typeID uint32) []byte {
+	buf := make([]byte, HeaderLen+4)
+	writeHeader(buf, shardID, ns, KeyTypeNode)
+	binary.BigEndian.PutUint32(buf[7:11], typeID)
+	return buf
 }
 
 // EncodeUniqueKey 编码唯一约束键 (不含 UID，支持 BatchGet 点查与事务行级互斥锁)

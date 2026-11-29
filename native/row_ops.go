@@ -1,0 +1,513 @@
+package native
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"strings"
+
+	"github.com/dgryski/go-farm"
+	"github.com/pkg/errors"
+
+	"github.com/wisdomatom/stateless-graph/schema"
+	"github.com/wisdomatom/stateless-graph/storage/flat"
+	"github.com/wisdomatom/stateless-graph/tok"
+	"github.com/wisdomatom/stateless-graph/types"
+	"github.com/wisdomatom/stateless-graph/x"
+)
+
+// isPackedRowAttr returns true if a predicate's value is stored inside the Node Row KV
+// rather than an external DataKey / ListDataKey.
+func isPackedRowAttr(meta *cachedSchemaMeta) bool {
+	return !meta.isList && meta.schemaType != types.VFloatID
+}
+
+// SetNodeRow writes all scalar fields of a new node by packing all regular scalars into
+// ONE single Node Row KV (KeyTypeNode = 0x06: TypeID || UID), completely eliminating
+// per-field DataKeys and dgraph.type Data/Index keys.
+func (t *Txn) SetNodeRow(ctx context.Context, bctx *BatchWriteContext, typeName string, uid uint64, fields []ScalarField) error {
+	shardID := flat.CalculateShardID(uid, 0)
+	typeID := flat.TypeNameToTypeID(typeName)
+	rowFields := make([]flat.RowField, 0, len(fields))
+
+	for _, f := range fields {
+		if f.Value == nil || f.Attr == "dgraph.type" {
+			continue
+		}
+		meta, err := bctx.getMeta(ctx, f.Attr)
+		if err != nil {
+			return err
+		}
+		typedVal, err := toTypedVal(f.Value, meta.schemaType)
+		if err != nil {
+			return errors.Wrapf(err, "native: convert value for %s", f.Attr)
+		}
+		binVal := types.Val{Tid: types.BinaryID}
+		if err := types.Marshal(typedVal, &binVal); err != nil {
+			return errors.Wrapf(err, "native: marshal value for %s", f.Attr)
+		}
+		valBytes := binVal.Value.([]byte)
+
+		if isPackedRowAttr(meta) {
+			rowFields = append(rowFields, flat.RowField{
+				AttrID:   meta.attrID,
+				ValType:  byte(meta.schemaType),
+				ValBytes: valBytes,
+			})
+		} else if meta.isList {
+			itemHash := farm.Fingerprint64(valBytes)
+			if err := t.store.engine.AddListData(t.kvTxn, shardID, t.ns, meta.attrID, uid, itemHash, byte(meta.schemaType), valBytes); err != nil {
+				return err
+			}
+		} else {
+			// VFloatID (vector) stored in separate DataKey to keep Node Row compact.
+			if err := t.store.engine.SetData(t.kvTxn, shardID, t.ns, meta.attrID, uid, byte(meta.schemaType), valBytes); err != nil {
+				return err
+			}
+		}
+
+		if meta.isIndexed && len(meta.tokenizers) > 0 {
+			for _, tk := range meta.tokenizers {
+				tokens, err := tok.BuildTokens(typedVal.Value, tk)
+				if err != nil {
+					return errors.Wrapf(err, "native: tokenize %s", f.Attr)
+				}
+				for _, token := range tokens {
+					if err := t.store.engine.AddIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if meta.isIndexed && meta.schemaType == types.VFloatID {
+			if err := t.insertVectorHNSW(ctx, meta.fullAttr, uid, valBytes); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Single TiKV KV write for the entire node's scalar fields + type membership!
+	nodeKey := flat.EncodeNodeKey(shardID, t.ns, typeID, uid)
+	return t.kvTxn.Set(nodeKey, flat.EncodeNodeRow(rowFields))
+}
+
+// UpdateNodeRow updates scalar fields of an existing node using 1 Get(NodeKey) + 1 Set(NodeKey),
+// cleanly removing old secondary indexes and UniqueKeys before writing new ones.
+func (t *Txn) UpdateNodeRow(ctx context.Context, bctx *BatchWriteContext, typeName string, uid uint64, fields []ScalarField, uniqueAttrs map[string]bool) error {
+	if len(fields) == 0 {
+		return nil
+	}
+	shardID := flat.CalculateShardID(uid, 0)
+	typeID := flat.TypeNameToTypeID(typeName)
+	nodeKey := flat.EncodeNodeKey(shardID, t.ns, typeID, uid)
+
+	// 1 single Get to load all existing packed scalar fields!
+	rowMap := make(map[uint32]flat.RowField)
+	if item, err := t.kvTxn.Get(nodeKey); err == nil {
+		if raw, verr := item.ValueCopy(nil); verr == nil && len(raw) > 0 {
+			if decoded := flat.DecodeNodeRow(raw); decoded != nil {
+				rowMap = decoded
+			}
+		}
+	}
+
+	rowModified := false
+	for _, f := range fields {
+		if f.Attr == "dgraph.type" {
+			continue
+		}
+		meta, err := bctx.getMeta(ctx, f.Attr)
+		if err != nil {
+			return err
+		}
+
+		// Clean old indexes & UniqueKey for single-value packed fields.
+		if isPackedRowAttr(meta) {
+			rowModified = true
+			if oldRF, exists := rowMap[meta.attrID]; exists && meta.isIndexed && len(meta.tokenizers) > 0 {
+				if oldSv, cerr := types.Convert(types.Val{Tid: types.TypeID(oldRF.ValType), Value: oldRF.ValBytes}, meta.schemaType); cerr == nil {
+					for _, tk := range meta.tokenizers {
+						if oldTokens, terr := tok.BuildTokens(oldSv.Value, tk); terr == nil {
+							for _, token := range oldTokens {
+								_ = t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid)
+								if uniqueAttrs[f.Attr] && (tk.Identifier() == tok.IdentExact || tk.Identifier() == tok.IdentHash) {
+									_ = t.kvTxn.Delete(flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(token)))
+								}
+							}
+						}
+					}
+				}
+			}
+
+			if f.Value == nil {
+				delete(rowMap, meta.attrID)
+				continue
+			}
+
+			typedVal, err := toTypedVal(f.Value, meta.schemaType)
+			if err != nil {
+				return errors.Wrapf(err, "native: convert update value for %s", f.Attr)
+			}
+			binVal := types.Val{Tid: types.BinaryID}
+			if err := types.Marshal(typedVal, &binVal); err != nil {
+				return errors.Wrapf(err, "native: marshal update value for %s", f.Attr)
+			}
+			valBytes := binVal.Value.([]byte)
+
+			rowMap[meta.attrID] = flat.RowField{
+				AttrID:   meta.attrID,
+				ValType:  byte(meta.schemaType),
+				ValBytes: valBytes,
+			}
+
+			if meta.isIndexed && len(meta.tokenizers) > 0 {
+				for _, tk := range meta.tokenizers {
+					tokens, terr := tok.BuildTokens(typedVal.Value, tk)
+					if terr != nil {
+						return terr
+					}
+					for _, token := range tokens {
+						if err := t.store.engine.AddIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid); err != nil {
+							return err
+						}
+						if uniqueAttrs[f.Attr] && (tk.Identifier() == tok.IdentExact || tk.Identifier() == tok.IdentHash) {
+							var uidBuf [8]byte
+							binary.BigEndian.PutUint64(uidBuf[:], uid)
+							if err := t.kvTxn.Set(flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(token)), uidBuf[:]); err != nil {
+								return err
+							}
+						}
+					}
+				}
+			}
+			continue
+		}
+
+		// Non-packed fields (e.g. VFloatID vectors) use DataKey + HNSW.
+		if f.Value == nil {
+			_ = t.store.engine.DeleteData(t.kvTxn, shardID, t.ns, meta.attrID, uid)
+			continue
+		}
+		typedVal, err := toTypedVal(f.Value, meta.schemaType)
+		if err != nil {
+			return errors.Wrapf(err, "native: convert update value for %s", f.Attr)
+		}
+		binVal := types.Val{Tid: types.BinaryID}
+		if err := types.Marshal(typedVal, &binVal); err != nil {
+			return errors.Wrapf(err, "native: marshal update value for %s", f.Attr)
+		}
+		valBytes := binVal.Value.([]byte)
+		if err := t.store.engine.SetData(t.kvTxn, shardID, t.ns, meta.attrID, uid, byte(meta.schemaType), valBytes); err != nil {
+			return err
+		}
+		if meta.isIndexed && meta.schemaType == types.VFloatID {
+			if err := t.insertVectorHNSW(ctx, meta.fullAttr, uid, valBytes); err != nil {
+				return err
+			}
+		}
+	}
+
+	if rowModified {
+		outFields := make([]flat.RowField, 0, len(rowMap))
+		for _, rf := range rowMap {
+			outFields = append(outFields, rf)
+		}
+		if err := t.kvTxn.Set(nodeKey, flat.EncodeNodeRow(outFields)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DeleteNodeRow deletes a node's packed row KV, all its secondary indexes, UniqueKeys,
+// external list/vector data, and outgoing/reverse edges.
+func (t *Txn) DeleteNodeRow(ctx context.Context, bctx *BatchWriteContext, typeName string, uid uint64, scalarAttrs []string, edgeAttrs []string) error {
+	shardID := flat.CalculateShardID(uid, 0)
+	typeID := flat.TypeNameToTypeID(typeName)
+	nodeKey := flat.EncodeNodeKey(shardID, t.ns, typeID, uid)
+
+	// 1 single Get to fetch all packed fields for index & UniqueKey cleanup!
+	var rowMap map[uint32]flat.RowField
+	if item, err := t.kvTxn.Get(nodeKey); err == nil {
+		if raw, verr := item.ValueCopy(nil); verr == nil && len(raw) > 0 {
+			rowMap = flat.DecodeNodeRow(raw)
+		}
+	}
+
+	for _, attr := range scalarAttrs {
+		if attr == "dgraph.type" {
+			continue
+		}
+		meta, err := bctx.getMeta(ctx, attr)
+		if err != nil {
+			continue
+		}
+		if isPackedRowAttr(meta) {
+			if rowMap != nil && meta.isIndexed && len(meta.tokenizers) > 0 {
+				if rf, exists := rowMap[meta.attrID]; exists {
+					if sv, cerr := types.Convert(types.Val{Tid: types.TypeID(rf.ValType), Value: rf.ValBytes}, meta.schemaType); cerr == nil {
+						for _, tk := range meta.tokenizers {
+							if tokens, terr := tok.BuildTokens(sv.Value, tk); terr == nil {
+								for _, token := range tokens {
+									_ = t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid)
+									if tk.Identifier() == tok.IdentExact || tk.Identifier() == tok.IdentHash {
+										_ = t.kvTxn.Delete(flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(token)))
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		} else if meta.isList {
+			if meta.isIndexed && len(meta.tokenizers) > 0 {
+				if valTypes, valBytesList, serr := t.store.engine.ScanData(t.kvTxn, shardID, t.ns, meta.attrID, uid); serr == nil {
+					for i, vb := range valBytesList {
+						if sv, cerr := types.Convert(types.Val{Tid: types.TypeID(valTypes[i]), Value: vb}, meta.schemaType); cerr == nil {
+							for _, tk := range meta.tokenizers {
+								if tokens, terr := tok.BuildTokens(sv.Value, tk); terr == nil {
+									for _, token := range tokens {
+										_ = t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid)
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			_ = t.store.engine.DeleteAllData(t.kvTxn, shardID, t.ns, meta.attrID, uid)
+		} else {
+			_ = t.store.engine.DeleteData(t.kvTxn, shardID, t.ns, meta.attrID, uid)
+		}
+	}
+
+	// Delete the packed Node Row KV itself.
+	_ = t.kvTxn.Delete(nodeKey)
+
+	// Delete outgoing & reverse edges.
+	for _, attr := range edgeAttrs {
+		meta, err := bctx.getMeta(ctx, attr)
+		if err != nil {
+			continue
+		}
+		if it, serr := t.store.engine.ScanOutEdgesKeyOnly(t.kvTxn, shardID, t.ns, meta.attrID, uid, 0); serr == nil {
+			var toUIDs []uint64
+			for it.Next() {
+				toUIDs = append(toUIDs, it.Entry().ToUID)
+			}
+			it.Close()
+			for _, toUID := range toUIDs {
+				_ = t.store.engine.DeleteEdge(t.kvTxn, shardID, t.ns, meta.attrID, uid, toUID)
+				if meta.isReversed {
+					_ = t.store.engine.DeleteReverseEdge(t.kvTxn, flat.CalculateShardID(toUID, 0), t.ns, meta.attrID, toUID, uid)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// BatchGetNodeRows fetches multiple scalar fields for a list of UIDs using ONE BatchGet
+// of packed Node Row Keys (1 key per node instead of 1 key per field!).
+// `typeNames` contains the concrete type name(s) (1 for concrete types, N for interfaces).
+func (s *Store) BatchGetNodeRows(ctx context.Context, ns uint32, typeNames []string, uids []uint64, rawAttrs []string) ([]map[string]any, error) {
+	numNodes := len(uids)
+	rows := make([]map[string]any, numNodes)
+	for i := range rows {
+		rows[i] = make(map[string]any, len(rawAttrs)+1)
+	}
+	if numNodes == 0 || len(typeNames) == 0 {
+		return rows, nil
+	}
+
+	// Separate packed scalar attrs from external VFloatID attrs.
+	type attrMeta struct {
+		rawAttr string
+		attrID  uint32
+		tid     types.TypeID
+	}
+	packedAttrs := make([]attrMeta, 0, len(rawAttrs))
+	extAttrs := make([]attrMeta, 0)
+	for _, ra := range rawAttrs {
+		aid := flat.PredicateToAttrID(ra)
+		fullAttr := x.NamespaceAttr(uint64(ns), ra)
+		tid := types.StringID
+		if su, ok := schema.State().Get(ctx, fullAttr); ok {
+			tid = types.TypeID(su.ValueType)
+		}
+		if tid == types.VFloatID {
+			extAttrs = append(extAttrs, attrMeta{rawAttr: ra, attrID: aid, tid: tid})
+		} else {
+			packedAttrs = append(packedAttrs, attrMeta{rawAttr: ra, attrID: aid, tid: tid})
+		}
+	}
+
+	rTxn, cleanup := s.readKVTxn(ctx)
+	defer cleanup()
+
+	// 1) BatchGet packed Node Row Keys (ONLY len(uids)*len(typeNames) keys!).
+	if len(packedAttrs) > 0 || len(typeNames) > 1 {
+		numTypes := len(typeNames)
+		typeIDs := make([]uint32, numTypes)
+		for tIdx, tn := range typeNames {
+			typeIDs[tIdx] = flat.TypeNameToTypeID(tn)
+		}
+		totalKeys := numNodes * numTypes
+		keys := make([][]byte, totalKeys)
+		for i, uid := range uids {
+			sid := flat.CalculateShardID(uid, 0)
+			base := i * numTypes
+			for tIdx, tid := range typeIDs {
+				keys[base+tIdx] = flat.EncodeNodeKey(sid, ns, tid, uid)
+			}
+		}
+
+		const batchSize = 2000
+		for start := 0; start < totalKeys; start += batchSize {
+			end := start + batchSize
+			if end > totalKeys {
+				end = totalKeys
+			}
+			resMap, err := rTxn.BatchGet(keys[start:end])
+			if err != nil {
+				return nil, err
+			}
+			for kIdx := start; kIdx < end; kIdx++ {
+				rawRow, ok := resMap[string(keys[kIdx])]
+				if !ok || len(rawRow) < 3 {
+					continue
+				}
+				nodeIdx := kIdx / numTypes
+				typeIdx := kIdx % numTypes
+				if numTypes > 1 {
+					rows[nodeIdx]["dgraph.type"] = []any{typeNames[typeIdx]}
+				}
+				decoded := flat.DecodeNodeRow(rawRow)
+				if decoded == nil {
+					continue
+				}
+				for _, am := range packedAttrs {
+					if rf, has := decoded[am.attrID]; has {
+						rawVal := make([]byte, 1+len(rf.ValBytes))
+						rawVal[0] = rf.ValType
+						copy(rawVal[1:], rf.ValBytes)
+						if val, okDec := decodeStoredVal(rawVal, am.tid); okDec {
+							rows[nodeIdx][am.rawAttr] = val
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 2) External VFloatID attrs (if any requested).
+	if len(extAttrs) > 0 {
+		numExt := len(extAttrs)
+		keys := make([][]byte, numNodes*numExt)
+		for i, uid := range uids {
+			sid := flat.CalculateShardID(uid, 0)
+			base := i * numExt
+			for j, am := range extAttrs {
+				keys[base+j] = flat.EncodeDataKey(sid, ns, am.attrID, uid)
+			}
+		}
+		resMap, err := rTxn.BatchGet(keys)
+		if err != nil {
+			return nil, err
+		}
+		for kIdx, k := range keys {
+			rawVal, ok := resMap[string(k)]
+			if !ok || len(rawVal) <= 1 {
+				continue
+			}
+			nodeIdx := kIdx / numExt
+			attrIdx := kIdx % numExt
+			if val, okDec := decodeStoredVal(rawVal, extAttrs[attrIdx].tid); okDec {
+				rows[nodeIdx][extAttrs[attrIdx].rawAttr] = val
+			}
+		}
+	}
+
+	return rows, nil
+}
+
+// GetNodeTypesForCandidates resolves the concrete type name of each UID by batch-checking
+// packed Node Row Keys across candidateTypes in a single BatchGet RPC.
+func (s *Store) GetNodeTypesForCandidates(ctx context.Context, ns uint32, uids []uint64, candidateTypes []string) (map[uint64]string, error) {
+	out := make(map[uint64]string, len(uids))
+	if len(uids) == 0 || len(candidateTypes) == 0 {
+		return out, nil
+	}
+	numTypes := len(candidateTypes)
+	typeIDs := make([]uint32, numTypes)
+	for i, tn := range candidateTypes {
+		typeIDs[i] = flat.TypeNameToTypeID(tn)
+	}
+	keys := make([][]byte, len(uids)*numTypes)
+	for i, uid := range uids {
+		sid := flat.CalculateShardID(uid, 0)
+		base := i * numTypes
+		for j, tid := range typeIDs {
+			keys[base+j] = flat.EncodeNodeKey(sid, ns, tid, uid)
+		}
+	}
+	rTxn, cleanup := s.readKVTxn(ctx)
+	defer cleanup()
+
+	resMap, err := rTxn.BatchGet(keys)
+	if err != nil {
+		return nil, err
+	}
+	for kIdx, k := range keys {
+		if _, found := resMap[string(k)]; found {
+			uid := uids[kIdx/numTypes]
+			if _, already := out[uid]; !already {
+				out[uid] = candidateTypes[kIdx%numTypes]
+			}
+		}
+	}
+	return out, nil
+}
+
+// DropType deletes all packed Node Row KVs for the given typeName in namespace ns.
+func (s *Store) DropType(ctx context.Context, ns uint32, typeName string) error {
+	typeID := flat.TypeNameToTypeID(typeName)
+	prefix := flat.NodeTypePrefix(0, ns, typeID)
+
+	txn := s.Begin(ns, true)
+	defer txn.Discard()
+
+	it := txn.kvTxn.NewIterator(x.KVIterOpts{
+		Prefix:         prefix,
+		PrefetchValues: false,
+		KeyOnly:        true,
+	})
+	var keys [][]byte
+	for it.Seek(prefix); it.Valid(); it.Next() {
+		k := it.Item().Key()
+		if !bytes.HasPrefix(k, prefix) {
+			break
+		}
+		cp := make([]byte, len(k))
+		copy(cp, k)
+		keys = append(keys, cp)
+	}
+	it.Close()
+	if len(keys) == 0 {
+		return nil
+	}
+	for _, k := range keys {
+		if err := txn.kvTxn.Delete(k); err != nil {
+			return err
+		}
+	}
+	return txn.Commit(ctx)
+}
+
+// inferTypeNameFromAttr extracts "<TypeName>" from "<TypeName>.<fieldName>".
+func inferTypeNameFromAttr(rawAttr string) string {
+	if idx := strings.IndexByte(rawAttr, '.'); idx > 0 {
+		return rawAttr[:idx]
+	}
+	return ""
+}

@@ -55,7 +55,7 @@ func (s *Store) LookupIndexRegex(ctx context.Context, ns uint32, rawAttr string,
 	}
 
 	// Exact regex verification via chunked BatchGet.
-	vals, present, err := s.batchGetSingleAttr(ctx, ns, attrID, candidates, readTs)
+	vals, present, err := s.batchGetSingleAttrFromRow(ctx, ns, rawAttr, attrID, candidates, readTs)
 	if err != nil {
 		return nil, err
 	}

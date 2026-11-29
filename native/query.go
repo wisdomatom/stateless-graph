@@ -19,36 +19,63 @@ import (
 	"github.com/wisdomatom/stateless-graph/x"
 )
 
-// ScanTypeUIDs scans UIDs belonging to `typeName` via dgraph.type exact index (KeyOnly).
+// ScanTypeUIDs scans UIDs belonging to `typeName` directly from packed Node Row keys (KeyOnly).
 func (s *Store) ScanTypeUIDs(ctx context.Context, ns uint32, typeName string, afterUID uint64, limit int) ([]uint64, error) {
 	rTxn, cleanup := s.readKVTxn(ctx)
 	defer cleanup()
 
-	tk, _ := tok.GetTokenizer("exact")
-	tokens, err := tok.BuildTokens(typeName, tk)
-	if err != nil || len(tokens) == 0 {
-		return nil, err
+	typeID := flat.TypeNameToTypeID(typeName)
+	prefix := flat.NodeTypePrefix(0, ns, typeID)
+	seekKey := prefix
+	if afterUID > 0 {
+		seekKey = flat.EncodeNodeKey(0, ns, typeID, afterUID+1)
 	}
-	attrID := flat.PredicateToAttrID("dgraph.type")
-	return s.engine.ScanIndexWithContext(ctx, rTxn, 0, ns, attrID, []byte(tokens[0]), afterUID, limit)
+	prefetch := 256
+	if limit > 0 && limit < prefetch {
+		prefetch = limit
+	} else if limit == 0 {
+		prefetch = 2000
+	}
+	it := rTxn.NewIterator(x.KVIterOpts{
+		Prefix:         prefix,
+		PrefetchValues: false,
+		PrefetchSize:   prefetch,
+		KeyOnly:        true,
+	})
+	defer it.Close()
+
+	var uids []uint64
+	if limit > 0 {
+		uids = make([]uint64, 0, limit)
+	}
+	for it.Seek(seekKey); it.Valid(); it.Next() {
+		k := it.Item().Key()
+		if len(k) != flat.NodeKeyLen || !bytes.HasPrefix(k, prefix) {
+			break
+		}
+		uid := binary.BigEndian.Uint64(k[11:19])
+		if afterUID > 0 && uid <= afterUID {
+			continue
+		}
+		uids = append(uids, uid)
+		if limit > 0 && len(uids) >= limit {
+			break
+		}
+	}
+	return uids, nil
 }
 
-// CountTypeUIDs counts all UIDs of `typeName` using a single KeyOnly index scan without allocating a full slice.
+// CountTypeUIDs counts all UIDs of `typeName` directly from packed Node Row keys (KeyOnly).
 func (s *Store) CountTypeUIDs(ctx context.Context, ns uint32, typeName string) (int, error) {
 	rTxn, cleanup := s.readKVTxn(ctx)
 	defer cleanup()
 
-	tk, _ := tok.GetTokenizer("exact")
-	tokens, err := tok.BuildTokens(typeName, tk)
-	if err != nil || len(tokens) == 0 {
-		return 0, err
-	}
-	attrID := flat.PredicateToAttrID("dgraph.type")
-	prefix := flat.IndexPrefix(0, ns, attrID, []byte(tokens[0]))
+	typeID := flat.TypeNameToTypeID(typeName)
+	prefix := flat.NodeTypePrefix(0, ns, typeID)
 	it := rTxn.NewIterator(x.KVIterOpts{
 		Prefix:         prefix,
 		PrefetchValues: false,
-		PrefetchSize:   5000,
+		PrefetchSize:   10000,
 		KeyOnly:        true,
 	})
 	defer it.Close()
@@ -117,8 +144,8 @@ func (s *Store) LookupIndexEq(ctx context.Context, ns uint32, rawAttr string, va
 		return uids, err
 	}
 
-	// Lossy tokenizer (e.g. hash): verify via BatchGet.
-	vals, present, err := s.batchGetSingleAttr(ctx, ns, attrID, uids, 0)
+	// Lossy tokenizer (e.g. hash): verify via BatchGet on packed Node Row.
+	vals, present, err := s.batchGetSingleAttrFromRow(ctx, ns, rawAttr, attrID, uids, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -397,9 +424,9 @@ func (s *Store) LookupIndexRange(ctx context.Context, ns uint32, rawAttr string,
 	}
 doneScan:
 
-	// Verify ONLY boundary-bucket UIDs via BatchGet!
+	// Verify ONLY boundary-bucket UIDs via BatchGet on packed Node Row!
 	if len(boundaryUIDs) > 0 {
-		vals, present, err := s.batchGetSingleAttr(ctx, ns, attrID, boundaryUIDs, 0)
+		vals, present, err := s.batchGetSingleAttrFromRow(ctx, ns, rawAttr, attrID, boundaryUIDs, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -544,6 +571,78 @@ func (s *Store) BatchGetNodesFields(ctx context.Context, ns uint32, uids []uint6
 		}
 	}
 	return rows, nil
+}
+
+// batchGetSingleAttrFromRow reads a single packed scalar attribute for `uids`
+// directly from packed Node Row KVs (with automatic fallback to legacy DataKey if needed).
+func (s *Store) batchGetSingleAttrFromRow(ctx context.Context, ns uint32, rawAttr string, attrID uint32, uids []uint64, readTs uint64, typeNames ...string) ([]types.Val, []bool, error) {
+	n := len(uids)
+	vals := make([]types.Val, n)
+	present := make([]bool, n)
+	if n == 0 {
+		return vals, present, nil
+	}
+	if len(typeNames) == 0 {
+		if tn := inferTypeNameFromAttr(rawAttr); tn != "" {
+			typeNames = []string{tn}
+		} else {
+			return s.batchGetSingleAttr(ctx, ns, attrID, uids, readTs)
+		}
+	}
+	const batchSize = 2000
+	var rTxn x.KVTxn
+	var cleanup func()
+	if readTs == 0 {
+		rTxn, cleanup = s.readKVTxn(ctx)
+	} else {
+		rTxn = s.db.NewTransactionAt(readTs, false)
+		cleanup = func() { rTxn.Discard() }
+	}
+	defer cleanup()
+
+	numTypes := len(typeNames)
+	typeIDs := make([]uint32, numTypes)
+	for i, tn := range typeNames {
+		typeIDs[i] = flat.TypeNameToTypeID(tn)
+	}
+
+	for start := 0; start < n; start += batchSize {
+		end := start + batchSize
+		if end > n {
+			end = n
+		}
+		chunkLen := end - start
+		keys := make([][]byte, chunkLen*numTypes)
+		for i, uid := range uids[start:end] {
+			sid := flat.CalculateShardID(uid, 0)
+			base := i * numTypes
+			for j, tid := range typeIDs {
+				keys[base+j] = flat.EncodeNodeKey(sid, ns, tid, uid)
+			}
+		}
+		resMap, err := rTxn.BatchGet(keys)
+		if err != nil {
+			return nil, nil, err
+		}
+		for i := 0; i < chunkLen; i++ {
+			base := i * numTypes
+			for j := 0; j < numTypes; j++ {
+				rawRow, ok := resMap[string(keys[base+j])]
+				if !ok || len(rawRow) < 3 {
+					continue
+				}
+				if vt, vb, found := flat.ExtractRowField(rawRow, attrID); found {
+					vals[start+i] = types.Val{
+						Tid:   types.TypeID(vt),
+						Value: vb,
+					}
+					present[start+i] = true
+					break
+				}
+			}
+		}
+	}
+	return vals, present, nil
 }
 
 func (s *Store) batchGetSingleAttr(ctx context.Context, ns uint32, attrID uint32, uids []uint64, readTs uint64) ([]types.Val, []bool, error) {

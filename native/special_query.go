@@ -156,7 +156,7 @@ func (s *Store) LookupIndexGeo(ctx context.Context, ns uint32, rawAttr string, f
 	}
 
 	// Exact verification against stored geometry using types.MatchGeo.
-	vals, present, err := s.batchGetSingleAttr(ctx, ns, attrID, merged.Uids, readTs)
+	vals, present, err := s.batchGetSingleAttrFromRow(ctx, ns, rawAttr, attrID, merged.Uids, readTs)
 	if err != nil {
 		return nil, err
 	}
@@ -300,38 +300,65 @@ func computeVectorMetric(a, b []float32, metric string) (dist float64, score flo
 
 // LookupIndexHas returns all sorted UIDs that have at least one value (or outgoing edge) for rawAttr.
 func (s *Store) LookupIndexHas(ctx context.Context, ns uint32, rawAttr string, isEdge bool) ([]uint64, error) {
-	readTs := worker.State.GetTimestamp(true)
-	rTxn := s.db.NewTransactionAt(readTs, false)
-	defer rTxn.Discard()
+	rTxn, cleanup := s.readKVTxn(ctx)
+	defer cleanup()
 
 	attrID := flat.PredicateToAttrID(rawAttr)
-	prefix := make([]byte, 11)
-	binary.BigEndian.PutUint16(prefix[0:2], 0)
-	binary.BigEndian.PutUint32(prefix[2:6], ns)
 	if isEdge {
+		prefix := make([]byte, 11)
+		binary.BigEndian.PutUint16(prefix[0:2], 0)
+		binary.BigEndian.PutUint32(prefix[2:6], ns)
 		prefix[6] = flat.KeyTypeEdge
-	} else {
-		prefix[6] = flat.KeyTypeData
-	}
-	binary.BigEndian.PutUint32(prefix[7:11], attrID)
+		binary.BigEndian.PutUint32(prefix[7:11], attrID)
 
+		it := rTxn.NewIterator(x.KVIterOpts{
+			Prefix:         prefix,
+			PrefetchValues: false,
+			KeyOnly:        true,
+		})
+		defer it.Close()
+
+		var uids []uint64
+		var lastUID uint64
+		for it.Seek(prefix); it.Valid(); it.Next() {
+			k := it.Item().Key()
+			if len(k) < 19 || !bytes.HasPrefix(k, prefix) {
+				break
+			}
+			uid := binary.BigEndian.Uint64(k[11:19])
+			if uid != lastUID {
+				uids = append(uids, uid)
+				lastUID = uid
+			}
+		}
+		return uids, nil
+	}
+
+	// Scalar predicate: scan packed Node Row KVs for the owning type and check attrID presence.
+	typeName := inferTypeNameFromAttr(rawAttr)
+	if typeName == "" {
+		return nil, nil
+	}
+	prefix := flat.NodeTypePrefix(0, ns, flat.TypeNameToTypeID(typeName))
 	it := rTxn.NewIterator(x.KVIterOpts{
 		Prefix:         prefix,
-		PrefetchValues: false,
+		PrefetchValues: true,
+		PrefetchSize:   1000,
 	})
 	defer it.Close()
 
 	var uids []uint64
-	var lastUID uint64
 	for it.Seek(prefix); it.Valid(); it.Next() {
 		k := it.Item().Key()
-		if len(k) < 19 || !bytes.HasPrefix(k, prefix) {
+		if len(k) != flat.NodeKeyLen || !bytes.HasPrefix(k, prefix) {
 			break
 		}
-		uid := binary.BigEndian.Uint64(k[11:19])
-		if uid != lastUID {
-			uids = append(uids, uid)
-			lastUID = uid
+		raw, err := it.Item().ValueCopy(nil)
+		if err != nil {
+			continue
+		}
+		if _, _, found := flat.ExtractRowField(raw, attrID); found {
+			uids = append(uids, binary.BigEndian.Uint64(k[11:19]))
 		}
 	}
 	return uids, nil
@@ -384,7 +411,7 @@ func (s *Store) CheckPassword(ctx context.Context, ns uint32, rawAttr string, ca
 	}
 	readTs := worker.State.GetTimestamp(true)
 	attrID := flat.PredicateToAttrID(rawAttr)
-	vals, present, err := s.batchGetSingleAttr(ctx, ns, attrID, candidateUIDs, readTs)
+	vals, present, err := s.batchGetSingleAttrFromRow(ctx, ns, rawAttr, attrID, candidateUIDs, readTs)
 	if err != nil {
 		return nil, err
 	}
