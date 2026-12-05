@@ -21,7 +21,7 @@
 - 🔍 **图数据协议与丰富计算 (DQL & Graph Protocol)**：
   支持完整的属性图（Property Graph）模型，包含深度多跳图遍历、条件级联过滤、递归最短路径、Facets 边属性及倒排全文检索。
 - 🧩 **自由网关与解耦架构**：
-  引擎专注于图协议与底层计算，上层可自由搭载独立网关（如 GraphQL 网关 `dgraph-graphql`、REST API 或自建微服务），拒绝臃肿耦合。
+  引擎专注于图协议与底层计算，上层可自由搭载独立网关（如 GraphQL 引擎 `zengraph`、REST API 或自建微服务），拒绝臃肿耦合。
 
 ---
 
@@ -30,7 +30,7 @@
 ```
                +--------------------------------------+
                |    Upper Gateway / Client Apps       |
-               | (dgraph-graphql / Custom API / CLI)  |
+               |   (zengraph / Custom API / CLI)      |
                +--------------------------------------+
                                   │ (Go In-Process Direct Call / gRPC)
                                   ▼
