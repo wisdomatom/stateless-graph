@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"math"
+	"sort"
 	"strings"
 
 	"github.com/dgryski/go-farm"
@@ -558,6 +560,121 @@ func (s *Store) GetNodeTypesForCandidates(ctx context.Context, ns uint32, uids [
 		}
 	}
 	return out, nil
+}
+
+// ScanTypeUIDRange performs an O(log N + K) KeyOnly range scan over packed Node Row keys
+// ([TypeID || UID(8B BE)]) for the given typeNames, bounded by optional minUID/maxUID,
+// afterUID cursor, and limit.
+func (s *Store) ScanTypeUIDRange(
+	ctx context.Context,
+	ns uint32,
+	typeNames []string,
+	minUID uint64, minIncl bool,
+	maxUID uint64, maxIncl bool,
+	afterUID uint64,
+	limit int,
+) ([]uint64, error) {
+	if len(typeNames) == 0 {
+		return nil, nil
+	}
+	var lo uint64
+	if minUID > 0 {
+		if !minIncl {
+			if minUID == math.MaxUint64 {
+				return nil, nil
+			}
+			lo = minUID + 1
+		} else {
+			lo = minUID
+		}
+	}
+	if afterUID > 0 {
+		if afterUID == math.MaxUint64 {
+			return nil, nil
+		}
+		if afterUID+1 > lo {
+			lo = afterUID + 1
+		}
+	}
+	hasMax := maxUID > 0
+	var hi uint64
+	if hasMax {
+		if !maxIncl {
+			hi = maxUID - 1
+		} else {
+			hi = maxUID
+		}
+		if lo > hi {
+			return nil, nil
+		}
+	}
+
+	rTxn, cleanup := s.readKVTxn(ctx)
+	defer cleanup()
+
+	prefetch := 256
+	if limit > 0 && limit < prefetch {
+		prefetch = limit + 1
+	}
+
+	var uids []uint64
+	if limit > 0 {
+		uids = make([]uint64, 0, limit)
+	}
+
+	singleType := len(typeNames) == 1
+	for _, typeName := range typeNames {
+		typeID := flat.TypeNameToTypeID(typeName)
+		prefix := flat.NodeTypePrefix(0, ns, typeID)
+		seekKey := prefix
+		if lo > 0 {
+			seekKey = flat.EncodeNodeKey(0, ns, typeID, lo)
+		}
+
+		it := rTxn.NewIterator(x.KVIterOpts{
+			Prefix:         prefix,
+			PrefetchValues: false,
+			PrefetchSize:   prefetch,
+			KeyOnly:        true,
+		})
+		for it.Seek(seekKey); it.Valid(); it.Next() {
+			if ctx.Err() != nil {
+				it.Close()
+				return nil, ctx.Err()
+			}
+			k := it.Item().Key()
+			if len(k) < len(prefix)+8 || !bytes.HasPrefix(k, prefix) {
+				break
+			}
+			uid := binary.BigEndian.Uint64(k[len(k)-8:])
+			if uid < lo {
+				continue
+			}
+			if hasMax && uid > hi {
+				break
+			}
+			uids = append(uids, uid)
+			if singleType && limit > 0 && len(uids) >= limit {
+				break
+			}
+		}
+		it.Close()
+	}
+
+	if !singleType && len(uids) > 1 {
+		sort.Slice(uids, func(i, j int) bool { return uids[i] < uids[j] })
+		uniq := uids[:0]
+		for _, u := range uids {
+			if len(uniq) == 0 || uniq[len(uniq)-1] != u {
+				uniq = append(uniq, u)
+			}
+		}
+		uids = uniq
+		if limit > 0 && len(uids) > limit {
+			uids = uids[:limit]
+		}
+	}
+	return uids, nil
 }
 
 // DropType deletes all packed Node Row KVs for the given typeName in namespace ns.
