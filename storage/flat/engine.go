@@ -112,10 +112,12 @@ type Engine interface {
 
 	// 二级索引操作
 	AddIndex(txn x.KVTxn, shardID uint16, ns uint32, attrID uint32, token []byte, uid uint64) error
+	AddIndexWithValue(txn x.KVTxn, shardID uint16, ns uint32, attrID uint32, token []byte, uid uint64, val []byte) error
 	DeleteIndex(txn x.KVTxn, shardID uint16, ns uint32, attrID uint32, token []byte, uid uint64) error
 	ScanIndex(txn x.KVTxn, shardID uint16, ns uint32, attrID uint32, token []byte) ([]uint64, error)
 	ScanIndexWithOptions(txn x.KVTxn, shardID uint16, ns uint32, attrID uint32, token []byte, afterUID uint64, limit int) ([]uint64, error)
 	ScanIndexWithContext(ctx context.Context, txn x.KVTxn, shardID uint16, ns uint32, attrID uint32, token []byte, afterUID uint64, limit int) ([]uint64, error)
+	ScanIndexWithValues(ctx context.Context, txn x.KVTxn, shardID uint16, ns uint32, attrID uint32, token []byte) ([]uint64, [][]byte, error)
 	ScanIndexExtremum(txn x.KVTxn, shardID uint16, ns uint32, attrID uint32, tokID byte, isMax bool) ([]byte, uint64, bool, error)
 }
 
@@ -305,6 +307,48 @@ func (e *DefaultEngine) scanInEdges(txn x.KVTxn, shardID uint16, ns uint32, attr
 func (e *DefaultEngine) AddIndex(txn x.KVTxn, shardID uint16, ns uint32, attrID uint32, token []byte, uid uint64) error {
 	k := EncodeIndexKey(shardID, ns, attrID, token, uid)
 	return txn.Set(k, nil)
+}
+
+func (e *DefaultEngine) AddIndexWithValue(txn x.KVTxn, shardID uint16, ns uint32, attrID uint32, token []byte, uid uint64, val []byte) error {
+	k := EncodeIndexKey(shardID, ns, attrID, token, uid)
+	return txn.Set(k, val)
+}
+
+func (e *DefaultEngine) ScanIndexWithValues(ctx context.Context, txn x.KVTxn, shardID uint16, ns uint32, attrID uint32, token []byte) ([]uint64, [][]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	prefix := IndexPrefix(shardID, ns, attrID, token)
+	opt := x.KVIterOpts{
+		Prefix:         prefix,
+		PrefetchValues: true,
+		PrefetchSize:   1024,
+		KeyOnly:        false,
+	}
+	it := txn.NewIterator(opt)
+	defer it.Close()
+
+	var uids []uint64
+	var vals [][]byte
+	steps := 0
+	for it.Seek(prefix); it.Valid(); it.Next() {
+		steps++
+		if steps&127 == 0 && ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		k := it.Item().Key()
+		if !bytes.HasPrefix(k, prefix) || len(k) < len(prefix)+8 {
+			break
+		}
+		uid := binary.BigEndian.Uint64(k[len(k)-8:])
+		var vCopy []byte
+		if raw, err := it.Item().ValueCopy(nil); err == nil && len(raw) > 0 {
+			vCopy = raw
+		}
+		uids = append(uids, uid)
+		vals = append(vals, vCopy)
+	}
+	return uids, vals, nil
 }
 
 func (e *DefaultEngine) DeleteIndex(txn x.KVTxn, shardID uint16, ns uint32, attrID uint32, token []byte, uid uint64) error {

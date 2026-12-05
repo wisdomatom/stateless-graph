@@ -128,6 +128,10 @@ func (s *Store) BackfillFieldIndex(ctx context.Context, ns uint32, typeName stri
 				if cerr != nil {
 					continue
 				}
+				var geoIdxVal []byte
+				if schemaType == types.GeoID {
+					geoIdxVal = encodeGeoPointIndexVal(rf.ValBytes)
+				}
 				for _, tk := range tokenizers {
 					tokens, terr := tok.BuildTokens(sv.Value, tk)
 					if terr != nil {
@@ -135,7 +139,12 @@ func (s *Store) BackfillFieldIndex(ctx context.Context, ns uint32, typeName stri
 						return totalBackfilled, errors.Wrapf(terr, "backfill: tokenize %s uid=%d", field.Predicate, entry.uid)
 					}
 					for _, token := range tokens {
-						if err := s.engine.AddIndex(wTxn.kvTxn, shardID, ns, attrID, []byte(token), entry.uid); err != nil {
+						if geoIdxVal != nil {
+							if err := s.engine.AddIndexWithValue(wTxn.kvTxn, shardID, ns, attrID, []byte(token), entry.uid, geoIdxVal); err != nil {
+								wTxn.Discard()
+								return totalBackfilled, err
+							}
+						} else if err := s.engine.AddIndex(wTxn.kvTxn, shardID, ns, attrID, []byte(token), entry.uid); err != nil {
 							wTxn.Discard()
 							return totalBackfilled, err
 						}

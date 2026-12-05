@@ -68,13 +68,21 @@ func (t *Txn) SetNodeRow(ctx context.Context, bctx *BatchWriteContext, typeName 
 		}
 
 		if meta.isIndexed && len(meta.tokenizers) > 0 {
+			var geoIdxVal []byte
+			if meta.schemaType == types.GeoID {
+				geoIdxVal = encodeGeoPointIndexVal(valBytes)
+			}
 			for _, tk := range meta.tokenizers {
 				tokens, err := tok.BuildTokens(typedVal.Value, tk)
 				if err != nil {
 					return errors.Wrapf(err, "native: tokenize %s", f.Attr)
 				}
 				for _, token := range tokens {
-					if err := t.store.engine.AddIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid); err != nil {
+					if geoIdxVal != nil {
+						if err := t.store.engine.AddIndexWithValue(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid, geoIdxVal); err != nil {
+							return err
+						}
+					} else if err := t.store.engine.AddIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid); err != nil {
 						return err
 					}
 				}
@@ -193,13 +201,21 @@ func (t *Txn) UpdateNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 			}
 
 			if meta.isIndexed && len(meta.tokenizers) > 0 {
+				var geoIdxVal []byte
+				if meta.schemaType == types.GeoID {
+					geoIdxVal = encodeGeoPointIndexVal(valBytes)
+				}
 				for _, tk := range meta.tokenizers {
 					tokens, terr := tok.BuildTokens(typedVal.Value, tk)
 					if terr != nil {
 						return terr
 					}
 					for _, token := range tokens {
-						if err := t.store.engine.AddIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid); err != nil {
+						if geoIdxVal != nil {
+							if err := t.store.engine.AddIndexWithValue(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid, geoIdxVal); err != nil {
+								return err
+							}
+						} else if err := t.store.engine.AddIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid); err != nil {
 							return err
 						}
 						if uniqueAttrs[f.Attr] && (tk.Identifier() == tok.IdentExact || tk.Identifier() == tok.IdentHash) {

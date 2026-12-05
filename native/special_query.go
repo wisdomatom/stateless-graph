@@ -131,7 +131,38 @@ const (
 	earthRadiusMeters  = 6371008.8
 	geoScanConcurrency = 16
 	geoPreFilterCutoff = 256
+	geoPointValLen     = 16 // [lon:float64 BE][lat:float64 BE], <=64B TiKV short_value inlined in Write CF
 )
+
+// encodeGeoPointIndexVal encodes a WKB *geom.Point into a 16-byte inline index value
+// (inlined in TiKV Write CF, 0 extra Default CF I/O). Returns nil for non-Point geometries.
+func encodeGeoPointIndexVal(wkbBytes []byte) []byte {
+	g, err := wkb.Unmarshal(wkbBytes)
+	if err != nil || g == nil {
+		return nil
+	}
+	pt, ok := g.(*geom.Point)
+	if !ok {
+		return nil
+	}
+	coords := pt.Coords()
+	if len(coords) < 2 {
+		return nil
+	}
+	buf := make([]byte, geoPointValLen)
+	binary.BigEndian.PutUint64(buf[0:8], math.Float64bits(coords[0]))
+	binary.BigEndian.PutUint64(buf[8:16], math.Float64bits(coords[1]))
+	return buf
+}
+
+func decodeGeoPointIndexVal(raw []byte) (lon, lat float64, ok bool) {
+	if len(raw) != geoPointValLen {
+		return 0, 0, false
+	}
+	lon = math.Float64frombits(binary.BigEndian.Uint64(raw[0:8]))
+	lat = math.Float64frombits(binary.BigEndian.Uint64(raw[8:16]))
+	return lon, lat, true
+}
 
 // haversineMeters computes exact great-circle spherical distance in meters between (lon1, lat1) and (lon2, lat2).
 func haversineMeters(lon1, lat1, lon2, lat2 float64) float64 {
@@ -311,8 +342,13 @@ func (s *Store) LookupIndexGeoWithFilter(ctx context.Context, ns uint32, rawAttr
 }
 
 // LookupIndexGeoNear executes a concurrent S2 `near` query with optional pre-filtering,
-// computes exact spherical great-circle distances (meters), and returns matches sorted nearest-first.
+// computing exact spherical great-circle distances (meters) directly from 16-byte inline
+// Point index values with ZERO Node Row fetches (falling back to BatchGet only for legacy
+// rows or non-Point geometries). Returns matches sorted nearest-first.
 func (s *Store) LookupIndexGeoNear(ctx context.Context, ns uint32, rawAttr string, lon, lat, maxDistMeters float64, allowedUIDs map[uint64]struct{}) ([]GeoMatch, error) {
+	if allowedUIDs != nil && len(allowedUIDs) == 0 {
+		return nil, nil
+	}
 	ptArg := fmt.Sprintf("[%v, %v]", lon, lat)
 	distArg := fmt.Sprintf("%f", maxDistMeters)
 	tokens, qData, err := types.GetGeoTokens(&pb.SrcFunction{
@@ -329,11 +365,117 @@ func (s *Store) LookupIndexGeoNear(ctx context.Context, ns uint32, rawAttr strin
 
 	readTs := s.readTimestamp(ctx)
 	attrID := flat.PredicateToAttrID(rawAttr)
-	cands, err := s.scanGeoCandidates(ctx, ns, attrID, tokens, readTs, allowedUIDs)
-	if err != nil || len(cands) == 0 {
-		return nil, err
+
+	// Pre-Filter fast path (<= 256 UIDs): skip S2 scan, single BatchGet + MatchGeo.
+	if allowedUIDs != nil && len(allowedUIDs) <= geoPreFilterCutoff {
+		cands := make([]uint64, 0, len(allowedUIDs))
+		for u := range allowedUIDs {
+			cands = append(cands, u)
+		}
+		sort.Slice(cands, func(i, j int) bool { return cands[i] < cands[j] })
+		return s.verifyGeoNearFromRows(ctx, ns, rawAttr, attrID, cands, readTs, qData, lon, lat)
 	}
 
+	// Parallel S2 Cell scan WITH 16-byte inline Point coordinates (TiKV Write CF short_value).
+	workers := len(tokens)
+	if workers > geoScanConcurrency {
+		workers = geoScanConcurrency
+	}
+	type cellChunk struct {
+		uids []uint64
+		vals [][]byte
+	}
+	chunks := make([]cellChunk, len(tokens))
+	jobs := make(chan int, len(tokens))
+	for i := range tokens {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	var firstErr error
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rTxn := s.db.NewTransactionAt(readTs, false)
+			defer rTxn.Discard()
+			for idx := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				uids, vals, serr := s.engine.ScanIndexWithValues(ctx, rTxn, 0, ns, attrID, []byte(tokens[idx]))
+				if serr != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = serr
+					}
+					errMu.Unlock()
+					return
+				}
+				chunks[idx] = cellChunk{uids: uids, vals: vals}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+
+	// Deduplicate UIDs across overlapping S2 cells; compute exact Haversine inline with 0 row fetches!
+	seen := make(map[uint64]struct{}, 256)
+	var matches []GeoMatch
+	var fallbackUIDs []uint64
+	usedInline := false
+
+	for _, ch := range chunks {
+		for i, uid := range ch.uids {
+			if _, dup := seen[uid]; dup {
+				continue
+			}
+			if allowedUIDs != nil {
+				if _, ok := allowedUIDs[uid]; !ok {
+					continue
+				}
+			}
+			seen[uid] = struct{}{}
+
+			if pLon, pLat, okInline := decodeGeoPointIndexVal(ch.vals[i]); okInline {
+				usedInline = true
+				dist := haversineMeters(lon, lat, pLon, pLat)
+				if dist <= maxDistMeters {
+					matches = append(matches, GeoMatch{UID: uid, Distance: dist})
+				}
+			} else {
+				fallbackUIDs = append(fallbackUIDs, uid)
+			}
+		}
+	}
+
+	if usedInline && len(fallbackUIDs) == 0 {
+		GlobalMetrics.CoveringScansTotal.Add(1)
+	}
+
+	if len(fallbackUIDs) > 0 {
+		sort.Slice(fallbackUIDs, func(i, j int) bool { return fallbackUIDs[i] < fallbackUIDs[j] })
+		fbMatches, ferr := s.verifyGeoNearFromRows(ctx, ns, rawAttr, attrID, fallbackUIDs, readTs, qData, lon, lat)
+		if ferr != nil {
+			return nil, ferr
+		}
+		matches = append(matches, fbMatches...)
+	}
+
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].Distance != matches[j].Distance {
+			return matches[i].Distance < matches[j].Distance
+		}
+		return matches[i].UID < matches[j].UID
+	})
+	return matches, nil
+}
+
+func (s *Store) verifyGeoNearFromRows(ctx context.Context, ns uint32, rawAttr string, attrID uint32, cands []uint64, readTs uint64, qData *types.GeoQueryData, lon, lat float64) ([]GeoMatch, error) {
 	vals, present, err := s.batchGetSingleAttrFromRow(ctx, ns, rawAttr, attrID, cands, readTs)
 	if err != nil {
 		return nil, err
