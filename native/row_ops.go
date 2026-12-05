@@ -24,7 +24,7 @@ func isPackedRowAttr(meta *cachedSchemaMeta) bool {
 
 // SetNodeRow writes all scalar fields of a new node by packing all regular scalars into
 // ONE single Node Row KV (KeyTypeNode = 0x06: TypeID || UID), completely eliminating
-// per-field DataKeys and dgraph.type Data/Index keys.
+// per-field DataKeys.
 func (t *Txn) SetNodeRow(ctx context.Context, bctx *BatchWriteContext, typeName string, uid uint64, fields []ScalarField) error {
 	_ = DefaultCatalog().EnsureLease(ctx, t.store, t.ns)
 	shardID := flat.CalculateShardID(uid, 0)
@@ -32,7 +32,7 @@ func (t *Txn) SetNodeRow(ctx context.Context, bctx *BatchWriteContext, typeName 
 	rowFields := make([]flat.RowField, 0, len(fields))
 
 	for _, f := range fields {
-		if f.Value == nil || f.Attr == "dgraph.type" {
+		if f.Value == nil {
 			continue
 		}
 		meta, err := bctx.getMeta(ctx, f.Attr)
@@ -153,9 +153,6 @@ func (t *Txn) UpdateNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 
 	rowModified := false
 	for _, f := range fields {
-		if f.Attr == "dgraph.type" {
-			continue
-		}
 		meta, err := bctx.getMeta(ctx, f.Attr)
 		if err != nil {
 			return err
@@ -328,9 +325,6 @@ func (t *Txn) DeleteNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 	}
 
 	for _, attr := range allScalarAttrs {
-		if attr == "dgraph.type" {
-			continue
-		}
 		meta, err := bctx.getMeta(ctx, attr)
 		if err != nil {
 			continue
@@ -477,7 +471,7 @@ func (s *Store) BatchGetNodeRows(ctx context.Context, ns uint32, typeNames []str
 				nodeIdx := kIdx / numTypes
 				typeIdx := kIdx % numTypes
 				if numTypes > 1 {
-					rows[nodeIdx]["dgraph.type"] = []any{typeNames[typeIdx]}
+					rows[nodeIdx]["__typename"] = typeNames[typeIdx]
 				}
 				decoded := flat.DecodeNodeRow(rawRow)
 				if decoded == nil {

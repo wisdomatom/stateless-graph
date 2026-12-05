@@ -1135,25 +1135,3 @@ func pathSignature(p *PathResult) string {
 	}
 	return b.String()
 }
-
-// GetNodeTypes batch-reads the primary dgraph.type for each UID.
-func (s *Store) GetNodeTypes(ctx context.Context, ns uint32, uids []uint64) (map[uint64]string, error) {
-	out := make(map[uint64]string, len(uids))
-	if len(uids) == 0 {
-		return out, nil
-	}
-	readTs := s.readTimestamp(ctx)
-	rTxn := s.db.NewTransactionAt(readTs, false)
-	defer rTxn.Discard()
-
-	attrID := flat.PredicateToAttrID("dgraph.type")
-	for _, uid := range uids {
-		_, valBytesList, err := s.engine.ScanData(rTxn, flat.CalculateShardID(uid, 0), ns, attrID, uid)
-		if err == nil && len(valBytesList) > 0 {
-			out[uid] = string(valBytesList[0])
-		} else {
-			out[uid] = "Unknown"
-		}
-	}
-	return out, nil
-}
