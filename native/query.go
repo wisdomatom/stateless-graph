@@ -203,6 +203,156 @@ func (s *Store) ScanTypeFilterRows(
 	return matched, nil
 }
 
+// ScanIndexOrderedFilter executes an Order-Driven Index Scan:
+// It iterates a sortable single-column index (`exact`/`int`/`float`/`bool`) in ASC or DESC order,
+// evaluates `matchFn` on batches of rows (residual filter such as regex), and early-stops
+// immediately once `offset + limit` matches are collected.
+func (s *Store) ScanIndexOrderedFilter(
+	ctx context.Context,
+	ns uint32,
+	typeName string,
+	sortAttr string,
+	desc bool,
+	filterAttr string,
+	isList bool,
+	offset int,
+	limit int,
+	maxScanRows int,
+	matchFn func(val any) bool,
+) ([]uint64, error) {
+	if limit <= 0 || matchFn == nil {
+		return nil, nil
+	}
+	fullSortAttr := x.NamespaceAttr(uint64(ns), sortAttr)
+	su, ok := schema.State().Get(ctx, fullSortAttr)
+	if !ok {
+		return nil, errors.Errorf("native: sort schema not found for %s", sortAttr)
+	}
+	var sortTokID byte
+	for _, tname := range su.Tokenizer {
+		if tk, has := tok.GetTokenizer(tname); has && tk.IsSortable() && !tk.IsLossy() {
+			sortTokID = tk.Identifier()
+			break
+		}
+	}
+	if sortTokID == 0 {
+		return nil, errors.Errorf("native: no non-lossy sortable index on %s", sortAttr)
+	}
+
+	sortAttrID := flat.PredicateToAttrID(sortAttr)
+	attrPrefix := flat.IndexAttrPrefix(0, ns, sortAttrID)
+	scanPrefix := append(append([]byte(nil), attrPrefix...), sortTokID)
+
+	rTxn, cleanup := s.readKVTxn(ctx)
+	defer cleanup()
+
+	needTotal := offset + limit
+	batchSize := needTotal * 2
+	if batchSize < 16 {
+		batchSize = 16
+	}
+	if batchSize > 128 {
+		batchSize = 128
+	}
+	if maxScanRows > 0 && batchSize > maxScanRows {
+		batchSize = maxScanRows
+	}
+	it := rTxn.NewIterator(x.KVIterOpts{
+		Prefix:         scanPrefix,
+		PrefetchValues: false,
+		PrefetchSize:   batchSize,
+		KeyOnly:        true,
+		IsReverse:      desc,
+	})
+	defer it.Close()
+
+	seekKey := scanPrefix
+	if desc {
+		seekKey = prefixUpperBound(scanPrefix)
+	}
+
+	GlobalMetrics.OrderDrivenScansTotal.Add(1)
+	var matched []uint64
+	totalScanned := 0
+	batchUIDs := make([]uint64, 0, batchSize)
+
+	flushBatch := func() error {
+		if len(batchUIDs) == 0 {
+			return nil
+		}
+		if isList {
+			listRows, err := s.BatchGetNodeListFields(ctx, ns, batchUIDs, []string{filterAttr})
+			if err != nil {
+				return err
+			}
+			for i, uid := range batchUIDs {
+				for _, item := range listRows[i][filterAttr] {
+					if matchFn(item) {
+						matched = append(matched, uid)
+						break
+					}
+				}
+				if len(matched) >= needTotal {
+					break
+				}
+			}
+		} else {
+			rows, err := s.BatchGetNodeRows(ctx, ns, []string{typeName}, batchUIDs, []string{filterAttr})
+			if err != nil {
+				return err
+			}
+			for i, uid := range batchUIDs {
+				if val, ok := rows[i][filterAttr]; ok && val != nil && matchFn(val) {
+					matched = append(matched, uid)
+					if len(matched) >= needTotal {
+						break
+					}
+				}
+			}
+		}
+		batchUIDs = batchUIDs[:0]
+		return nil
+	}
+
+	for it.Seek(seekKey); it.Valid(); it.Next() {
+		if totalScanned&63 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		k := it.Item().Key()
+		if len(k) < 20 || !bytes.HasPrefix(k, scanPrefix) {
+			break
+		}
+		totalScanned++
+		if maxScanRows > 0 && totalScanned > maxScanRows {
+			return nil, ErrScanBudgetExceeded
+		}
+		uid := binary.BigEndian.Uint64(k[len(k)-8:])
+		batchUIDs = append(batchUIDs, uid)
+		if len(batchUIDs) >= batchSize {
+			if err := flushBatch(); err != nil {
+				return nil, err
+			}
+			if len(matched) >= needTotal {
+				break
+			}
+		}
+	}
+	if len(matched) < needTotal {
+		if err := flushBatch(); err != nil {
+			return nil, err
+		}
+	}
+
+	if offset >= len(matched) {
+		return nil, nil
+	}
+	matched = matched[offset:]
+	if len(matched) > limit {
+		matched = matched[:limit]
+	}
+	return matched, nil
+}
+
 // ScanTypeUIDs scans UIDs belonging to `typeName` directly from packed Node Row keys (KeyOnly).
 func (s *Store) ScanTypeUIDs(ctx context.Context, ns uint32, typeName string, afterUID uint64, limit int) ([]uint64, error) {
 	rTxn, cleanup := s.readKVTxn(ctx)

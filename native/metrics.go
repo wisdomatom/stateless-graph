@@ -17,6 +17,7 @@ type EngineMetrics struct {
 	CoveringScansTotal    atomic.Int64
 	VectorCacheHits       atomic.Int64
 	VectorCacheMisses     atomic.Int64
+	OrderDrivenScansTotal atomic.Int64
 }
 
 // GlobalMetrics is the process-wide metrics singleton.
@@ -37,5 +38,6 @@ func (m *EngineMetrics) Snapshot() map[string]int64 {
 		"covering_scans_total":     m.CoveringScansTotal.Load(),
 		"vector_cache_hits":        m.VectorCacheHits.Load(),
 		"vector_cache_misses":      m.VectorCacheMisses.Load(),
+		"order_driven_scans_total": m.OrderDrivenScansTotal.Load(),
 	}
 }
