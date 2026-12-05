@@ -22,6 +22,69 @@ import (
 // the configured MaxUnindexedScanRows budget (> 0).
 var ErrScanBudgetExceeded = errors.New("native: unindexed scan exceeded max_unindexed_scan_rows budget")
 
+// LookupUnique resolves a single UID for an `@uni` predicate via a direct single-key
+// TiKV PointGet on KeyTypeUnique (avoiding range Scan iterator overhead).
+func (s *Store) LookupUnique(ctx context.Context, ns uint32, rawAttr string, value any) (uint64, bool, error) {
+	fullAttr := x.NamespaceAttr(uint64(ns), rawAttr)
+	su, ok := schema.State().Get(ctx, fullAttr)
+	if !ok {
+		return 0, false, errors.Errorf("native: schema not found for %s", rawAttr)
+	}
+	var eqTok tok.Tokenizer
+	for _, tname := range su.Tokenizer {
+		tk, has := tok.GetTokenizer(tname)
+		if !has {
+			continue
+		}
+		if tname == "exact" {
+			eqTok = tk
+			break
+		}
+		if tname == "hash" && eqTok == nil {
+			eqTok = tk
+		} else if eqTok == nil {
+			eqTok = tk
+		}
+	}
+	if eqTok == nil {
+		return 0, false, nil
+	}
+	typedVal, err := toTypedVal(value, types.TypeID(su.ValueType))
+	if err != nil {
+		return 0, false, err
+	}
+	toks, err := tok.BuildTokens(typedVal.Value, eqTok)
+	if err != nil || len(toks) == 0 {
+		return 0, false, err
+	}
+	attrID := flat.PredicateToAttrID(rawAttr)
+	key := flat.EncodeUniqueKey(0, ns, attrID, []byte(toks[0]))
+
+	rTxn, cleanup := s.readKVTxn(ctx)
+	defer cleanup()
+
+	item, err := rTxn.Get(key)
+	if err != nil {
+		if err == x.ErrKeyNotFound {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	var uid uint64
+	var valid bool
+	err = item.Value(func(val []byte) error {
+		if len(val) == 8 {
+			uid = binary.BigEndian.Uint64(val)
+			valid = true
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	return uid, valid, nil
+}
+
 // LookupIndexPrefix performs a prefix range scan on an `@index(exact)` string predicate
 // (e.g. for `^prefix` regex queries) using 1 TiKV prefix scan and 0 full-table scans.
 func (s *Store) LookupIndexPrefix(ctx context.Context, ns uint32, rawAttr string, prefix string, afterUID uint64, limit int) ([]uint64, error) {

@@ -370,7 +370,7 @@ func (s *Store) CountIndexEq(ctx context.Context, ns uint32, rawAttr string, val
 	it := rTxn.NewIterator(x.KVIterOpts{
 		Prefix:         prefix,
 		PrefetchValues: false,
-		PrefetchSize:   10000,
+		PrefetchSize:   256,
 		KeyOnly:        true,
 	})
 	defer it.Close()
