@@ -18,6 +18,191 @@ import (
 	"github.com/wisdomatom/stateless-graph/x"
 )
 
+// ErrScanBudgetExceeded is returned when an unindexed streaming scan exceeds
+// the configured MaxUnindexedScanRows budget (> 0).
+var ErrScanBudgetExceeded = errors.New("native: unindexed scan exceeded max_unindexed_scan_rows budget")
+
+// LookupIndexPrefix performs a prefix range scan on an `@index(exact)` string predicate
+// (e.g. for `^prefix` regex queries) using 1 TiKV prefix scan and 0 full-table scans.
+func (s *Store) LookupIndexPrefix(ctx context.Context, ns uint32, rawAttr string, prefix string, afterUID uint64, limit int) ([]uint64, error) {
+	fullAttr := x.NamespaceAttr(uint64(ns), rawAttr)
+	if !schema.State().HasTokenizer(ctx, tok.IdentExact, fullAttr) {
+		return nil, errors.Errorf("native: attribute %s does not have exact index for prefix scan", rawAttr)
+	}
+	attrID := flat.PredicateToAttrID(rawAttr)
+	attrPrefix := flat.IndexAttrPrefix(0, ns, attrID)
+	scanPrefix := make([]byte, 0, len(attrPrefix)+1+len(prefix))
+	scanPrefix = append(scanPrefix, attrPrefix...)
+	scanPrefix = append(scanPrefix, tok.IdentExact)
+	scanPrefix = append(scanPrefix, prefix...)
+
+	rTxn, cleanup := s.readKVTxn(ctx)
+	defer cleanup()
+
+	it := rTxn.NewIterator(x.KVIterOpts{
+		Prefix:         scanPrefix,
+		PrefetchValues: false,
+		PrefetchSize:   256,
+		KeyOnly:        true,
+	})
+	defer it.Close()
+
+	var uids []uint64
+	for it.Seek(scanPrefix); it.Valid(); it.Next() {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		k := it.Item().Key()
+		if len(k) < 20 || !bytes.HasPrefix(k, scanPrefix) {
+			break
+		}
+		uid := binary.BigEndian.Uint64(k[len(k)-8:])
+		if afterUID > 0 && uid <= afterUID {
+			continue
+		}
+		uids = append(uids, uid)
+	}
+	if len(uids) == 0 {
+		return nil, nil
+	}
+	sort.Slice(uids, func(i, j int) bool { return uids[i] < uids[j] })
+	// Deduplicate
+	uniq := uids[:0]
+	for _, u := range uids {
+		if len(uniq) == 0 || uniq[len(uniq)-1] != u {
+			uniq = append(uniq, u)
+		}
+	}
+	if limit > 0 && len(uniq) > limit {
+		uniq = uniq[:limit]
+	}
+	return uniq, nil
+}
+
+// ScanTypeFilterRows streams packed Node Rows in 512-row chunks for unindexed predicates
+// (including regex without index), supporting:
+//   - Immediate early-stop once `limit` matches are collected (when `limit > 0`)
+//   - Per-chunk context timeout cancellation
+//   - Optional circuit breaker via `maxScanRows` (> 0 enforces limit; 0 = unlimited)
+func (s *Store) ScanTypeFilterRows(
+	ctx context.Context,
+	ns uint32,
+	typeNames []string,
+	rawAttr string,
+	isList bool,
+	afterUID uint64,
+	limit int,
+	maxScanRows int,
+	matchFn func(val any) bool,
+) ([]uint64, error) {
+	if len(typeNames) == 0 || matchFn == nil {
+		return nil, nil
+	}
+	const chunkSize = 512
+	attrID := flat.PredicateToAttrID(rawAttr)
+	fullAttr := x.NamespaceAttr(uint64(ns), rawAttr)
+	targetTid := types.StringID
+	if su, ok := schema.State().Get(ctx, fullAttr); ok {
+		targetTid = types.TypeID(su.ValueType)
+	}
+
+	rTxn, cleanup := s.readKVTxn(ctx)
+	defer cleanup()
+
+	var matched []uint64
+	totalScanned := 0
+
+	for _, typeName := range typeNames {
+		typeID := flat.TypeNameToTypeID(typeName)
+		prefix := flat.NodeTypePrefix(0, ns, typeID)
+		seekKey := prefix
+		if afterUID > 0 {
+			seekKey = flat.EncodeNodeKey(0, ns, typeID, afterUID+1)
+		}
+
+		it := rTxn.NewIterator(x.KVIterOpts{
+			Prefix:         prefix,
+			PrefetchValues: !isList,
+			PrefetchSize:   chunkSize,
+			KeyOnly:        isList,
+		})
+		for it.Seek(seekKey); it.Valid(); it.Next() {
+			if totalScanned&63 == 0 && ctx.Err() != nil {
+				it.Close()
+				return nil, ctx.Err()
+			}
+			k := it.Item().Key()
+			if len(k) != flat.NodeKeyLen || !bytes.HasPrefix(k, prefix) {
+				break
+			}
+			uid := binary.BigEndian.Uint64(k[11:19])
+			if afterUID > 0 && uid <= afterUID {
+				continue
+			}
+
+			totalScanned++
+			if maxScanRows > 0 && totalScanned > maxScanRows {
+				it.Close()
+				return nil, ErrScanBudgetExceeded
+			}
+
+			hit := false
+			if isList {
+				sid := flat.CalculateShardID(uid, 0)
+				valTypes, valBytesList, err := s.engine.ScanData(rTxn, sid, ns, attrID, uid)
+				if err == nil {
+					for i, vb := range valBytesList {
+						raw := make([]byte, 1+len(vb))
+						raw[0] = valTypes[i]
+						copy(raw[1:], vb)
+						if dec, ok := decodeStoredVal(raw, targetTid); ok && matchFn(dec) {
+							hit = true
+							break
+						}
+					}
+				}
+			} else {
+				rawRow, err := it.Item().ValueCopy(nil)
+				if err == nil && len(rawRow) > 0 {
+					_, decoded := flat.DecodeNodeRowWithVersion(rawRow)
+					if rf, exists := decoded[attrID]; exists {
+						raw := make([]byte, 1+len(rf.ValBytes))
+						raw[0] = rf.ValType
+						copy(raw[1:], rf.ValBytes)
+						if dec, ok := decodeStoredVal(raw, targetTid); ok && matchFn(dec) {
+							hit = true
+						}
+					}
+				}
+			}
+
+			if hit {
+				matched = append(matched, uid)
+				if limit > 0 && len(typeNames) == 1 && len(matched) >= limit {
+					it.Close()
+					return matched, nil
+				}
+			}
+		}
+		it.Close()
+	}
+
+	if len(typeNames) > 1 && len(matched) > 1 {
+		sort.Slice(matched, func(i, j int) bool { return matched[i] < matched[j] })
+		uniq := matched[:0]
+		for _, u := range matched {
+			if len(uniq) == 0 || uniq[len(uniq)-1] != u {
+				uniq = append(uniq, u)
+			}
+		}
+		matched = uniq
+	}
+	if limit > 0 && len(matched) > limit {
+		matched = matched[:limit]
+	}
+	return matched, nil
+}
+
 // ScanTypeUIDs scans UIDs belonging to `typeName` directly from packed Node Row keys (KeyOnly).
 func (s *Store) ScanTypeUIDs(ctx context.Context, ns uint32, typeName string, afterUID uint64, limit int) ([]uint64, error) {
 	rTxn, cleanup := s.readKVTxn(ctx)
