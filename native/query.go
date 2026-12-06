@@ -428,10 +428,17 @@ func (s *Store) ScanTypeUIDs(ctx context.Context, ns uint32, typeName string, af
 		seekKey = flat.EncodeNodeKey(0, ns, typeID, afterUID+1)
 	}
 	prefetch := 256
-	if limit > 0 && limit < prefetch {
-		prefetch = limit
-	} else if limit == 0 {
-		prefetch = 2000
+	if limit > 0 {
+		if limit < prefetch {
+			prefetch = limit + 1
+		} else if limit > prefetch {
+			prefetch = limit + 1
+			if prefetch > 10240 {
+				prefetch = 10240
+			}
+		}
+	} else {
+		prefetch = 4096
 	}
 	it := rTxn.NewIterator(x.KVIterOpts{
 		Prefix:         prefix,

@@ -642,8 +642,17 @@ func (s *Store) ScanTypeUIDRange(
 	defer cleanup()
 
 	prefetch := 256
-	if limit > 0 && limit < prefetch {
-		prefetch = limit + 1
+	if limit > 0 {
+		if limit < prefetch {
+			prefetch = limit + 1
+		} else if limit > prefetch {
+			prefetch = limit + 1
+			if prefetch > 10240 {
+				prefetch = 10240
+			}
+		}
+	} else {
+		prefetch = 4096
 	}
 
 	var uids []uint64
