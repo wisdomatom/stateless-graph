@@ -703,7 +703,8 @@ func (s *Store) LookupIndexRange(ctx context.Context, ns uint32, rawAttr string,
 
 	var tv2 types.Val
 	var tok2 []byte
-	if op == "between" {
+	isDualBound := op == "between" || op == "range_gt_lt" || op == "range_gt_le" || op == "range_ge_lt"
+	if isDualBound {
 		tv2, err = toTypedVal(val2, schemaType)
 		if err != nil {
 			return nil, err
@@ -726,7 +727,7 @@ func (s *Store) LookupIndexRange(ctx context.Context, ns uint32, rawAttr string,
 
 	var seekKey []byte
 	switch op {
-	case "gt", "ge", "between":
+	case "gt", "ge", "between", "range_gt_lt", "range_gt_le", "range_ge_lt":
 		seekKey = flat.IndexPrefix(0, ns, attrID, tok1)
 	case "lt", "le":
 		seekKey = tokPrefix
@@ -810,13 +811,29 @@ func (s *Store) LookupIndexRange(ctx context.Context, ns uint32, rawAttr string,
 			}
 			guaranteedUIDs = append(guaranteedUIDs, uid)
 
-		case "between":
+		case "between", "range_gt_lt", "range_gt_le", "range_ge_lt":
+			minIncl := op == "between" || op == "range_ge_lt"
+			maxIncl := op == "between" || op == "range_gt_le"
 			cmpHi := bytes.Compare(tokenBytes, tok2)
 			if cmpHi > 0 {
 				goto doneScan
 			}
+			if cmpHi == 0 && !maxIncl {
+				if isLossy {
+					boundaryUIDs = append(boundaryUIDs, uid)
+					continue
+				}
+				goto doneScan
+			}
 			cmpLo := bytes.Compare(tokenBytes, tok1)
 			if cmpLo < 0 {
+				continue
+			}
+			if cmpLo == 0 && !minIncl {
+				if isLossy {
+					boundaryUIDs = append(boundaryUIDs, uid)
+					continue
+				}
 				continue
 			}
 			if isLossy && (cmpLo == 0 || cmpHi == 0) {
@@ -843,9 +860,16 @@ doneScan:
 				continue
 			}
 			matched := false
-			if op == "between" {
+			switch op {
+			case "between":
 				matched = types.CompareBetween(dst, tv1, tv2)
-			} else {
+			case "range_gt_lt":
+				matched = types.CompareVals("gt", dst, tv1) && types.CompareVals("lt", dst, tv2)
+			case "range_gt_le":
+				matched = types.CompareVals("gt", dst, tv1) && types.CompareVals("le", dst, tv2)
+			case "range_ge_lt":
+				matched = types.CompareVals("ge", dst, tv1) && types.CompareVals("lt", dst, tv2)
+			default:
 				matched = types.CompareVals(op, dst, tv1)
 			}
 			if matched {
