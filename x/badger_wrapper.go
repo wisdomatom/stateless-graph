@@ -7,6 +7,7 @@ package x
 
 import (
 	"context"
+	"math"
 	"sort"
 	"sync"
 
@@ -261,6 +262,9 @@ func (t *badgerTxn) CommitAt(commitTs uint64, callback func(error)) error {
 			t.lockedSet = nil
 		}
 	}()
+	if commitTs == 0 || commitTs == math.MaxUint64 {
+		commitTs = GetNextTs()
+	}
 	return t.txn.CommitAt(commitTs, callback)
 }
 

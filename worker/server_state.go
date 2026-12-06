@@ -163,7 +163,11 @@ func (s *ServerState) InitStorage() {
 			if err := txn.Set(leaseKey, buf); err != nil {
 				return err
 			}
-			if err := txn.CommitAt(math.MaxUint64, nil); err != nil {
+			commitTs := uint64(math.MaxUint64)
+			if len(x.WorkerConfig.TiKVAddrs) == 0 {
+				commitTs = newMax
+			}
+			if err := txn.CommitAt(commitTs, nil); err != nil {
 				return err
 			}
 			start, end = currentMax, newMax
@@ -201,7 +205,11 @@ func (s *ServerState) InitStorage() {
 			if err := txn.Set(leaseKey, buf); err != nil {
 				return err
 			}
-			if err := txn.CommitAt(math.MaxUint64, nil); err != nil {
+			commitTs := uint64(math.MaxUint64)
+			if len(x.WorkerConfig.TiKVAddrs) == 0 {
+				commitTs = newMax
+			}
+			if err := txn.CommitAt(commitTs, nil); err != nil {
 				return err
 			}
 			start, end = currentMax, newMax

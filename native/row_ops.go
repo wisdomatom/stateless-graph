@@ -113,6 +113,7 @@ func (t *Txn) SetNodeRow(ctx context.Context, bctx *BatchWriteContext, typeName 
 	// Single TiKV KV write for the entire node's scalar fields + type membership + SchemaVer!
 	nodeKey := flat.EncodeNodeKey(shardID, t.ns, typeID, uid)
 	GlobalMetrics.NodeRowsWritten.Add(1)
+	DefaultStats().RecordTableMutation(t.ns, typeName, 1)
 	return t.kvTxn.Set(nodeKey, flat.EncodeNodeRowWithVersion(DefaultCatalog().LocalVersion(t.ns), rowFields))
 }
 
@@ -375,6 +376,7 @@ func (t *Txn) DeleteNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 
 	// Delete the packed Node Row KV itself.
 	GlobalMetrics.NodeRowsDeleted.Add(1)
+	DefaultStats().RecordTableMutation(t.ns, typeName, 1)
 	_ = t.kvTxn.Delete(nodeKey)
 
 	// Delete outgoing & reverse edges.
