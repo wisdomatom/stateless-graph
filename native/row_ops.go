@@ -466,10 +466,14 @@ func (s *Store) BatchGetNodeRows(ctx context.Context, ns uint32, typeNames []str
 			if shared != nil && !shared.isWrite {
 				var missingKeys [][]byte
 				resMap = make(map[string][]byte, end-start)
+				stats := ExecStatsFromContext(ctx)
 				for kIdx := start; kIdx < end; kIdx++ {
 					ks := string(keys[kIdx])
 					if raw, ok := shared.getCachedRow(ks); ok {
 						resMap[ks] = raw
+						if stats != nil {
+							stats.RowCacheHits.Add(1)
+						}
 					} else {
 						missingKeys = append(missingKeys, keys[kIdx])
 					}

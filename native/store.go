@@ -90,7 +90,13 @@ type txnCtxKey struct{}
 
 // WithTxn attaches a shared *Txn to ctx so subsequent native reads and writes
 // participate in the same transaction (with full read-your-own-writes visibility).
+// If ctx carries an *ExecStats collector, the transaction's KVTxn is automatically instrumented.
 func WithTxn(ctx context.Context, txn *Txn) context.Context {
+	if txn != nil {
+		if stats := ExecStatsFromContext(ctx); stats != nil {
+			txn.kvTxn = wrapKVTxnWithStats(txn.kvTxn, stats)
+		}
+	}
 	return context.WithValue(ctx, txnCtxKey{}, txn)
 }
 
@@ -108,12 +114,23 @@ func TxnFromContext(ctx context.Context) *Txn {
 // readKVTxn returns either the active shared transaction's KVTxn (with a no-op cleanup)
 // or a fresh read-only KVTxn (with Discard cleanup).
 func (s *Store) readKVTxn(ctx context.Context) (x.KVTxn, func()) {
+	stats := ExecStatsFromContext(ctx)
 	if shared := TxnFromContext(ctx); shared != nil {
-		return shared.kvTxn, func() {}
+		return wrapKVTxnWithStats(shared.kvTxn, stats), func() {}
 	}
 	readTs := worker.State.GetTimestamp(true)
 	rTxn := s.db.NewTransactionAt(readTs, false)
-	return rTxn, func() { rTxn.Discard() }
+	return wrapKVTxnWithStats(rTxn, stats), func() { rTxn.Discard() }
+}
+
+// BeginWithContext starts a new native read or read-write transaction and attaches
+// any per-request ExecStats collector present in ctx.
+func (s *Store) BeginWithContext(ctx context.Context, ns uint32, update bool) *Txn {
+	txn := s.Begin(ns, update)
+	if stats := ExecStatsFromContext(ctx); stats != nil {
+		txn.kvTxn = wrapKVTxnWithStats(txn.kvTxn, stats)
+	}
+	return txn
 }
 
 // Begin starts a new native read or read-write transaction.
