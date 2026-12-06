@@ -455,15 +455,41 @@ func (s *Store) BatchGetNodeRows(ctx context.Context, ns uint32, typeNames []str
 			}
 		}
 
+		shared := TxnFromContext(ctx)
 		const batchSize = 2000
 		for start := 0; start < totalKeys; start += batchSize {
 			end := start + batchSize
 			if end > totalKeys {
 				end = totalKeys
 			}
-			resMap, err := rTxn.BatchGet(keys[start:end])
-			if err != nil {
-				return nil, err
+			var resMap map[string][]byte
+			if shared != nil && !shared.isWrite {
+				var missingKeys [][]byte
+				resMap = make(map[string][]byte, end-start)
+				for kIdx := start; kIdx < end; kIdx++ {
+					ks := string(keys[kIdx])
+					if raw, ok := shared.getCachedRow(ks); ok {
+						resMap[ks] = raw
+					} else {
+						missingKeys = append(missingKeys, keys[kIdx])
+					}
+				}
+				if len(missingKeys) > 0 {
+					fetched, err := rTxn.BatchGet(missingKeys)
+					if err != nil {
+						return nil, err
+					}
+					shared.putCachedRows(fetched)
+					for k, v := range fetched {
+						resMap[k] = v
+					}
+				}
+			} else {
+				var err error
+				resMap, err = rTxn.BatchGet(keys[start:end])
+				if err != nil {
+					return nil, err
+				}
 			}
 			for kIdx := start; kIdx < end; kIdx++ {
 				rawRow, ok := resMap[string(keys[kIdx])]
@@ -550,6 +576,9 @@ func (s *Store) GetNodeTypesForCandidates(ctx context.Context, ns uint32, uids [
 	resMap, err := rTxn.BatchGet(keys)
 	if err != nil {
 		return nil, err
+	}
+	if shared := TxnFromContext(ctx); shared != nil && !shared.isWrite {
+		shared.putCachedRows(resMap)
 	}
 	for kIdx, k := range keys {
 		if _, found := resMap[string(k)]; found {

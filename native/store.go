@@ -53,6 +53,37 @@ type Txn struct {
 	isWrite   bool
 	committed bool
 	discarded bool
+
+	rowCacheMu sync.Mutex
+	rowCache   map[string][]byte // Per-snapshot read-only NodeRow cache (unused for write txns)
+}
+
+func (t *Txn) getCachedRow(key string) ([]byte, bool) {
+	if t == nil || t.isWrite {
+		return nil, false
+	}
+	t.rowCacheMu.Lock()
+	if t.rowCache == nil {
+		t.rowCacheMu.Unlock()
+		return nil, false
+	}
+	val, ok := t.rowCache[key]
+	t.rowCacheMu.Unlock()
+	return val, ok
+}
+
+func (t *Txn) putCachedRows(resMap map[string][]byte) {
+	if t == nil || t.isWrite || len(resMap) == 0 {
+		return
+	}
+	t.rowCacheMu.Lock()
+	if t.rowCache == nil {
+		t.rowCache = make(map[string][]byte, len(resMap))
+	}
+	for k, v := range resMap {
+		t.rowCache[k] = v
+	}
+	t.rowCacheMu.Unlock()
 }
 
 type txnCtxKey struct{}
