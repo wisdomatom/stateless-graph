@@ -1,69 +1,90 @@
-# Stateless Graph (无状态图数据协议与计算引擎)
+# Stateless Graph
 
-[![Go Version](https://img.shields.io/badge/Go-%3E%3D1.22-blue.svg)](https://golang.org/)
-[![License](https://img.shields.io/badge/License-Apache%202.0-green.svg)](LICENSE.txt)
-[![Status](https://img.shields.io/badge/Status-Active-brightgreen.svg)]()
+[![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat&logo=go)](https://golang.org)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
-**Stateless Graph** 是一个极简、轻量、高纯度的**开源图数据协议与无状态图计算引擎**。
+**Stateless Graph** is a cloud-native, **compute-storage decoupled** multi-model graph engine written in Go. It runs seamlessly from **zero-dependency embedded BadgerDB** (single binary) to **horizontally scalable distributed TiKV clusters** with full ACID Percolator transactions.
 
-它摒弃了传统图数据库沉重的有状态单体与复杂的 Raft 状态机运维负担，采用现代云原生**“存算分离”**架构，底层由分布式强一致事务存储（**TiKV**）或单机轻量引擎（**BadgerDB**）驱动，专注于提供标准图遍历、DQL 执行求值、倒排索引与 MVCC 图模型。
-
----
-
-## 核心特性
-
-- 🚀 **存算分离与纯无状态 (Stateless Architecture)**：
-  计算节点不绑定本地状态，节点无状态弹性扩缩容，彻底解决图数据库分布式再平衡（Rebalance）与集群分裂难题。
-- ⚡ **TiKV 原生分布式事务驱动 (TiKV-Native Backing)**：
-  依托 TiKV 分布式 Percolator 事务模型与 Multi-Raft 存储底座，原生支持 PB 级图数据、ACID 强一致性及毫秒级图检索。
-- 📦 **零开销进程内嵌入模式 (Embedded In-Process Engine)**：
-  支持直接作为 Go 依赖包导入项目，内部通过虚拟管道内存直连，**0 外部端口监听，0 网络开销**，可在 30ms 内完成热启动、事务写入与多跳图回查。
-- 🔍 **图数据协议与丰富计算 (DQL & Graph Protocol)**：
-  支持完整的属性图（Property Graph）模型，包含深度多跳图遍历、条件级联过滤、递归最短路径、Facets 边属性及倒排全文检索。
-- 🧩 **自由网关与解耦架构**：
-  引擎专注于图协议与底层计算，上层可自由搭载独立网关（如 GraphQL 引擎 `zengraph`、REST API 或自建微服务），拒绝臃肿耦合。
+Designed as the native storage and execution core behind [ZenGraph](https://github.com/wisdomatom/zengraph) (and embeddable directly as a Go library), it eliminates legacy DQL/gRPC/Raft-in-compute overhead and speaks directly to KV storage via packed Row V2 keys, order-preserving composite indexes, HNSW vectors, parallel S2 geo indexes, and graph traversal algorithms.
 
 ---
 
-## 架构概览
+## Key Capabilities
 
+- **Embedded-to-Distributed Dual Backend (`BadgerDB` ↔ `TiKV`)**
+  - **Embedded mode**: Zero external dependencies; single-binary local BadgerDB with MVCC transactions (`tiKVAddrs = nil`).
+  - **Distributed mode**: Pure stateless compute over TiKV (`Percolator` 1PC / AsyncCommit), scaling reads and writes horizontally without Raft group rebalancing in the compute tier.
+- **Packed Row V2 + Active Catalog + Online DDL**
+  - Packs all scalar fields of a node into a single `[TypeID || UID]` KV entry with embedded `SchemaVer` barriers, eliminating per-field DataKey amplification and preventing orphan indexes across stale instances.
+  - Per-schema Active Catalog with 5s Lease (0 RPC hot path), $O(\Delta)$ incremental diff sync, and non-blocking 3-stage Online DDL backfill (`write_only` → batched backfill → `public`).
+- **Order-Preserving Composite Indexes & Covering Scans**
+  - Multi-column `@idx` / `@uniIdx` tuple encoding supporting `ASC`/`DESC` order pushdown, KeyOnly counts, and natural Index-Only Covering Scans (0 row fetches).
+- **Multi-Model Native Operators**
+  - **Graph Traversal**: Bidirectional concurrent BFS, weighted Bidirectional Dijkstra, Yen's K-Shortest Simple Paths, and Supernode circuit breakers.
+  - **Vector Search**: 64-shard TTL-bounded `SharedVectorCache` + Hybrid Pre-Filtered HNSW ANN (exact single-`BatchGet` fallback for small filtered candidate sets).
+  - **Geo Spatial**: 16-worker parallel S2 covering scan + 16-byte `(lon, lat)` inlined directly in TiKV `Write CF short_value` for zero-fetch exact Haversine nearest-first sorting.
+- **Observability & Lightweight CBO Stats**
+  - Per-request lock-free `ExecStats` (`kvGets`, `kvBatchGets`, `kvScans`, `kvKeysScanned`, `kvBytesRead/Written`, `rowCacheHits`), Prometheus `/metrics`, and O(hot-table) multi-instance TiKV-shared CBO statistics (safe for 500k+ schemas).
+
+---
+
+## Architecture
+
+```text
+               +----------------------------------------------+
+               |    Upper API / GraphQL Engine / Go Apps      |
+               |         (zengraph / Custom Go App)           |
+               +----------------------------------------------+
+                                      │ In-Process Go Call (Zero gRPC / Zero DQL)
+                                      ▼
+      ==================================================================
+      |                stateless-graph / native Engine                 |
+      |  ┌──────────────────┐ ┌──────────────────┐ ┌────────────────┐ |
+      |  | Packed Row V2 &  | | Composite Index  | | Graph / Vector | |
+      |  | Snapshot RowCache| | & Online DDL     | | & S2 Geo Algo  | |
+      |  └──────────────────┘ └──────────────────┘ └────────────────┘ |
+      |  ┌──────────────────┐ ┌──────────────────┐ ┌────────────────┐ |
+      |  | Active Catalog   | | O(Hot-Table) CBO | | Per-Request    | |
+      |  | (5s Lease + Diff)| | Stats + CAS Lease| | KV ExecStats   | |
+      |  └──────────────────┘ └──────────────────┘ └────────────────┘ |
+      ==================================================================
+                                      │ Unified x.KVDB / storage/flat
+                                      ▼
+               +----------------------------------------------+
+               |     TiKV Cluster (Distributed, Petabyte)     |
+               |          or BadgerDB (Embedded Local)        |
+               +----------------------------------------------+
 ```
-               +--------------------------------------+
-               |    Upper Gateway / Client Apps       |
-               |   (zengraph / Custom API / CLI)      |
-               +--------------------------------------+
-                                  │ (Go In-Process Direct Call / gRPC)
-                                  ▼
-      ==========================================================
-      |               Stateless Graph Core Engine              |
-      |  ┌─────────────┐   ┌─────────────┐   ┌───────────────┐ |
-      |  | DQL Parser  |   | Graph Query |   | Schema/Types  | |
-      |  └─────────────┘   └─────────────┘   └───────────────┘ |
-      |  ┌─────────────┐   ┌─────────────┐   ┌───────────────┐ |
-      |  | MVCC Posting|   |   Tokenizer |   | Graph Algo    | |
-      |  └─────────────┘   └─────────────┘   └───────────────┘ |
-      ==========================================================
-                                  │
-                                  ▼
-               +--------------------------------------+
-               |        Storage Engine Layer          |
-               |   [TiKV Distributed KV] / [BadgerDB]  |
-               +--------------------------------------+
-```
 
 ---
 
-## 快速上手 (Quick Start)
+## Benchmarks (Single-Node Local TiKV v8.5.8, Go HTTP Keep-Alive)
 
-### 1. 作为 Go 模块依赖引入
+Measured end-to-end through `zengraph` → `stateless-graph/native` → local single-node TiKV (`--log-level 3`, 0 errors):
+
+| Workload | Concurrency | Throughput | Latency (P50 / P99) | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| **Concurrent Batch Writes** (60k rows) | 256 (batch 40) | **27,373 rows/s** | 345.6ms / 678.0ms | 100% success, 0 errors, 1PC/AsyncCommit |
+| **UID PointGet** (`where: { id: { eq } }`) | 128 | **12,935 QPS** | 8.81ms / 25.92ms | Single-snapshot RowCache (1 KV RPC) |
+| **`@uni` Filtered Count** (`aggregate`) | 128 | **12,619 QPS** | 9.20ms / 24.99ms | Direct `KeyTypeUnique` single-key `Get` |
+| **`@uni` PointGet + Row Fetch** | 128 | **8,608 QPS** | 14.13ms / 29.67ms | `LookupUnique` PointGet + `BatchGet` |
+| **Paginated Scan** (`limit: 50`) | 64 | **2,656 QPS** (**132,810 rows/s**) | 22.06ms / 48.57ms | Dynamic `ScanBatchSize` KeyOnly + `BatchGet` |
+| **Embedded BadgerDB Full Suite** (30+ suites) | — | **2.04s total** | — | Zero external dependencies |
+
+---
+
+## Quickstart
+
+### Option 1: Start Local TiKV via Docker Compose
 
 ```bash
-go get github.com/wisdomatom/stateless-graph
+docker compose up -d
+# PD endpoint ready at 127.0.0.1:2379
 ```
 
-### 2. 嵌入式模式 (In-Process Mode)
+*(Alternatively, with TiUP: `tiup playground v8.5.8 --mode tikv-slim --kv 1 --pd 1 --without-monitor`)*
 
-无需额外部署独立图数据库进程，直接在 Go 代码中以内置库形式运行：
+### Option 2: Embed Directly in Go (BadgerDB or TiKV)
 
 ```go
 package main
@@ -71,89 +92,52 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
 
 	"github.com/wisdomatom/stateless-graph/embeding"
+	"github.com/wisdomatom/stateless-graph/native"
 )
 
 func main() {
-	ctx := context.Background()
-
-	// 1. 初始化无状态图引擎（直连 TiKV 集群）
-	ed, err := embeding.NewEmbedDgraph(embeding.Options{
-		TiKVAddrs: []string{"127.0.0.1:2379"},
-		TmpDir:    "/tmp/stateless_graph",
+	// Leave TiKVAddrs empty for zero-dependency embedded BadgerDB,
+	// or pass []string{"127.0.0.1:2379"} for a distributed TiKV cluster.
+	ed, err := embeding.NewDgraphEmbed(embeding.Config{
+		EmbedDataDir: "./data",
+		TiKVAddrs:    nil, // or []string{"127.0.0.1:2379"}
 	})
 	if err != nil {
-		log.Fatalf("Failed to initialize graph engine: %v", err)
+		panic(err)
 	}
 	defer ed.Close()
 
-	// 2. 写入图节点与属性 (Mutation)
-	nquads := `
-		_:user <name> "Alice" .
-		_:user <dgraph.type> "User" .
-	`
-	assigned, err := ed.Mutate(ctx, []byte(nquads), true)
-	if err != nil {
-		log.Fatalf("Mutation failed: %v", err)
-	}
-	fmt.Printf("Created Node UID: %s\n", assigned.Uids["user"])
+	store := native.DefaultStore()
+	ctx := context.Background()
 
-	// 3. 执行 DQL 图查询 (Query)
-	query := fmt.Sprintf(`{
-		user(func: uid(%s)) {
-			uid
-			name
-		}
-	}`, assigned.Uids["user"])
+	// Write a packed Node Row inside an ACID transaction
+	uid, _, _ := native.AllocateUids(1)
+	txn := store.BeginWithContext(ctx, 0, true)
+	defer txn.Discard()
 
-	resp, err := ed.Query(ctx, query)
-	if err != nil {
-		log.Fatalf("Query failed: %v", err)
+	bctx := native.NewBatchWriteContext(0)
+	_ = txn.SetNodeRow(ctx, bctx, "User", uid, []native.ScalarField{
+		{Attr: "User.name", Value: "Alice"},
+		{Attr: "User.age", Value: int64(28)},
+	})
+	if err := txn.Commit(ctx); err != nil {
+		panic(err)
 	}
-	fmt.Printf("Query Response: %s\n", string(resp.Json))
+
+	// Read back in a single-TSO snapshot transaction
+	rTxn := store.BeginRead(0)
+	defer rTxn.Discard()
+	rCtx := native.WithTxn(ctx, rTxn)
+
+	rows, _ := store.BatchGetNodeRows(rCtx, 0, []string{"User"}, []uint64{uid}, []string{"User.name", "User.age"})
+	fmt.Printf("Loaded node 0x%x: %+v\n", uid, rows[0])
 }
 ```
 
 ---
 
-## 独立节点模式 (Alpha CLI)
+## License
 
-`stateless-graph` 同样支持编译为独立的无状态计算节点服务：
-
-```bash
-# 编译二进制
-go build -o bin/stateless-graph ./dgraph
-
-# 启动无状态图服务（连接外部 TiKV）
-./bin/stateless-graph alpha \
-  --my=127.0.0.1:7080 \
-  --tikv="127.0.0.1:2379" \
-  --postings=/tmp/stateless_p \
-  --wal=/tmp/stateless_w
-```
-
----
-
-## 模块结构
-
-```text
-stateless-graph/
-├── embeding/      # 零端口全内存嵌入式引擎入口
-├── dql/           # DQL 语法解析器与抽象语法树 (AST)
-├── query/         # 图遍历、执行计划与求值引擎
-├── posting/       # 倒排列表与 MVCC 多版本并发控制
-├── schema/        # 图 Schema 定义与元数据校验
-├── types/         # 基础标量类型与 Facets 边属性比较器
-├── tok/           # 全文检索、精确匹配与向量分词器
-├── algo/          # 高性能 UID 集合交并差算法
-├── x/             # 统一存储适配层 (TiKV / BadgerDB)
-└── protos/        # 图通信与标准序列化协议定义
-```
-
----
-
-## 开源协议
-
-本项目遵循 [Apache License 2.0](LICENSE.txt)。
+Apache License 2.0. See [LICENSE](LICENSE).
