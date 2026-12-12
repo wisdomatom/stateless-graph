@@ -3,7 +3,6 @@ package native
 import (
 	"container/heap"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -11,15 +10,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
-
-	"github.com/dgraph-io/dgo/v250/protos/api"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/wisdomatom/stateless-graph/protos/pb"
 	"github.com/wisdomatom/stateless-graph/schema"
 	"github.com/wisdomatom/stateless-graph/storage/flat"
-	"github.com/wisdomatom/stateless-graph/types/facets"
 	"github.com/wisdomatom/stateless-graph/x"
 )
 
@@ -103,53 +97,6 @@ func (h *pathResultHeap) Pop() any {
 	item := old[n-1]
 	*h = old[:n-1]
 	return item
-}
-
-// EncodeFloatFacet encodes a single float64 edge facet for SetEdge.
-func EncodeFloatFacet(key string, val float64) []byte {
-	var buf [8]byte
-	binary.LittleEndian.PutUint64(buf[:], math.Float64bits(val))
-	raw, _ := proto.Marshal(&pb.Facets{
-		Facets: []*api.Facet{
-			{Key: key, Value: buf[:], ValType: api.Facet_FLOAT},
-		},
-	})
-	return raw
-}
-
-// DecodeFacetValue decodes a single protobuf Facet into a Go value.
-func DecodeFacetValue(f *api.Facet) any {
-	if f == nil {
-		return nil
-	}
-	v, err := facets.ValFor(f)
-	if err != nil {
-		return string(f.Value)
-	}
-	if t, ok := v.Value.(time.Time); ok {
-		return t.UTC().Format(time.RFC3339)
-	}
-	return v.Value
-}
-
-// DecodeFacetsSlice decodes a slice of protobuf Facets into a map[string]any.
-func DecodeFacetsSlice(fl []*api.Facet) map[string]any {
-	res := make(map[string]any, len(fl))
-	for _, f := range fl {
-		res[f.Key] = DecodeFacetValue(f)
-	}
-	return res
-}
-
-func decodeProtoFacets(raw []byte) map[string]any {
-	if len(raw) == 0 {
-		return map[string]any{}
-	}
-	var fl pb.Facets
-	if err := proto.Unmarshal(raw, &fl); err != nil {
-		return map[string]any{}
-	}
-	return DecodeFacetsSlice(fl.Facets)
 }
 
 func extractFacetWeight(fMap map[string]any, weightFacet string) (float64, bool) {
@@ -325,7 +272,10 @@ func (s *Store) KShortestPaths(ctx context.Context, ns uint32, opts ShortestPath
 							var fMap map[string]any
 							wgt := 1.0
 							if needFacets {
-								fMap = decodeProtoFacets(entry.Facets)
+								fMap = DecodeFacetsBytes(entry.Facets)
+								if fMap == nil {
+									fMap = map[string]any{}
+								}
 								if opts.EdgeFilter != nil && !opts.EdgeFilter(pred, fMap) {
 									continue
 								}
@@ -434,7 +384,10 @@ func (s *Store) KShortestPaths(ctx context.Context, ns uint32, opts ShortestPath
 							var fMap map[string]any
 							wgt := 1.0
 							if needFacets {
-								fMap = decodeProtoFacets(entry.Facets)
+								fMap = DecodeFacetsBytes(entry.Facets)
+								if fMap == nil {
+									fMap = map[string]any{}
+								}
 								if opts.EdgeFilter != nil && !opts.EdgeFilter(pred, fMap) {
 									continue
 								}

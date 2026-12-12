@@ -5,11 +5,8 @@ import (
 	"encoding/binary"
 	"sync"
 
-	"github.com/dgraph-io/dgo/v250/protos/api"
 	"github.com/pkg/errors"
-	"google.golang.org/protobuf/proto"
 
-	"github.com/wisdomatom/stateless-graph/protos/pb"
 	"github.com/wisdomatom/stateless-graph/storage/flat"
 	"github.com/wisdomatom/stateless-graph/tok"
 	"github.com/wisdomatom/stateless-graph/types"
@@ -19,7 +16,7 @@ import (
 // EdgeResult holds a traversed target UID and optional decoded facets.
 type EdgeResult struct {
 	ToUID  uint64
-	Facets []*api.Facet
+	Facets map[string]any
 }
 
 // BatchScanOutEdges scans outgoing edges for multiple source UIDs concurrently.
@@ -49,10 +46,7 @@ func (s *Store) BatchScanOutEdges(ctx context.Context, ns uint32, rawAttr string
 				entry := it.Entry()
 				er := EdgeResult{ToUID: entry.ToUID}
 				if needFacets && len(entry.Facets) > 0 {
-					var f pb.Facets
-					if uerr := proto.Unmarshal(entry.Facets, &f); uerr == nil {
-						er.Facets = f.Facets
-					}
+					er.Facets = DecodeFacetsBytes(entry.Facets)
 				}
 				edges = append(edges, er)
 			}
@@ -105,10 +99,7 @@ func (s *Store) BatchScanOutEdges(ctx context.Context, ns uint32, rawAttr string
 				entry := it.Entry()
 				er := EdgeResult{ToUID: entry.ToUID}
 				if needFacets && len(entry.Facets) > 0 {
-					var f pb.Facets
-					if uerr := proto.Unmarshal(entry.Facets, &f); uerr == nil {
-						er.Facets = f.Facets
-					}
+					er.Facets = DecodeFacetsBytes(entry.Facets)
 				}
 				edges = append(edges, er)
 			}

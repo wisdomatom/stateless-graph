@@ -3,77 +3,17 @@ package native
 import (
 	"context"
 	"encoding/binary"
-	"fmt"
-	"time"
 
-	"github.com/dgraph-io/dgo/v250/protos/api"
 	"github.com/dgryski/go-farm"
-	"google.golang.org/protobuf/proto"
 
-	"github.com/wisdomatom/stateless-graph/protos/pb"
 	"github.com/wisdomatom/stateless-graph/schema"
 	"github.com/wisdomatom/stateless-graph/storage/flat"
 	"github.com/wisdomatom/stateless-graph/tok"
 	"github.com/wisdomatom/stateless-graph/tok/hnsw"
 	"github.com/wisdomatom/stateless-graph/types"
-	"github.com/wisdomatom/stateless-graph/types/facets"
 	"github.com/wisdomatom/stateless-graph/worker"
 	"github.com/wisdomatom/stateless-graph/x"
 )
-
-// EncodeFacetsMap encodes a map of facet key -> Go value into serialized pb.Facets bytes.
-func EncodeFacetsMap(fMap map[string]any) ([]byte, error) {
-	if len(fMap) == 0 {
-		return nil, nil
-	}
-	fl := &pb.Facets{
-		Facets: make([]*api.Facet, 0, len(fMap)),
-	}
-	for k, v := range fMap {
-		if v == nil {
-			continue
-		}
-		var rawStr string
-		switch tv := v.(type) {
-		case string:
-			rawStr = fmt.Sprintf("%q", tv)
-		case time.Time:
-			rawStr = tv.UTC().Format(time.RFC3339)
-		case int:
-			rawStr = fmt.Sprintf("%d", tv)
-		case int64:
-			rawStr = fmt.Sprintf("%d", tv)
-		case float64:
-			if tv == float64(int64(tv)) {
-				rawStr = fmt.Sprintf("%.1f", tv)
-			} else {
-				rawStr = fmt.Sprintf("%g", tv)
-			}
-		case bool:
-			if tv {
-				rawStr = "true"
-			} else {
-				rawStr = "false"
-			}
-		default:
-			rawStr = fmt.Sprintf("%q", fmt.Sprintf("%v", tv))
-		}
-		f, err := facets.FacetFor(k, rawStr)
-		if err != nil {
-			// Fallback to string facet
-			f = &api.Facet{
-				Key:     k,
-				Value:   []byte(fmt.Sprintf("%v", v)),
-				ValType: api.Facet_STRING,
-			}
-		}
-		fl.Facets = append(fl.Facets, f)
-	}
-	if len(fl.Facets) == 0 {
-		return nil, nil
-	}
-	return proto.Marshal(fl)
-}
 
 // DeleteEdge deletes a directed edge (and its reverse edge if configured in schema).
 func (t *Txn) DeleteEdge(ctx context.Context, bctx *BatchWriteContext, fromUID, toUID uint64, rawAttr string) error {
