@@ -272,3 +272,243 @@ func (s *Store) AddIndexOnlineDDL(ctx context.Context, ns uint32, updatedSchema 
 	}
 	return totalRows, nil
 }
+
+// BackfillFacetIndex idempotently builds opt-in secondary facet indexes (`edgeAttr@facetName`)
+// for all historical outgoing edges of `typeName` in bounded batches.
+func (s *Store) BackfillFacetIndex(
+	ctx context.Context,
+	ns uint32,
+	typeName string,
+	edgeAttr string,
+	facetNames []string,
+	batchSize int,
+) (int64, error) {
+	if s == nil {
+		return 0, errors.New("native: store is nil")
+	}
+	if len(facetNames) == 0 {
+		return 0, nil
+	}
+	if batchSize <= 0 {
+		batchSize = defaultBackfillBatchSize
+	}
+
+	typeID := flat.TypeNameToTypeID(typeName)
+	prefix := flat.NodeTypePrefix(0, ns, typeID)
+
+	var totalEdges int64
+	var lastUID uint64
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return totalEdges, err
+		}
+		rTxn, cleanup := s.readKVTxn(ctx)
+		seekKey := prefix
+		if lastUID > 0 {
+			seekKey = flat.EncodeNodeKey(0, ns, typeID, lastUID+1)
+		}
+		it := rTxn.NewIterator(x.KVIterOpts{
+			Prefix:         prefix,
+			PrefetchValues: false,
+			PrefetchSize:   batchSize,
+			KeyOnly:        true,
+		})
+		uids := make([]uint64, 0, batchSize)
+		for it.Seek(seekKey); it.Valid() && len(uids) < batchSize; it.Next() {
+			k := it.Item().Key()
+			if len(k) != flat.NodeKeyLen || !bytes.HasPrefix(k, prefix) {
+				break
+			}
+			uid := binary.BigEndian.Uint64(k[11:19])
+			if lastUID > 0 && uid <= lastUID {
+				continue
+			}
+			uids = append(uids, uid)
+			lastUID = uid
+		}
+		it.Close()
+		cleanup()
+
+		if len(uids) == 0 {
+			break
+		}
+
+		edgeMap, err := s.BatchScanOutEdges(ctx, ns, edgeAttr, uids, true)
+		if err != nil {
+			return totalEdges, err
+		}
+
+		wTxn := s.Begin(ns, true)
+		var batchEdges int64
+		for _, fromUID := range uids {
+			for _, e := range edgeMap[fromUID] {
+				if len(e.Facets) == 0 {
+					continue
+				}
+				hasAny := false
+				for _, fn := range facetNames {
+					if v, ok := e.Facets[fn]; ok && v != nil {
+						hasAny = true
+						break
+					}
+				}
+				if !hasAny {
+					continue
+				}
+				if err := wTxn.writeFacetIndexEntries(edgeAttr, fromUID, e.ToUID, e.Facets, facetNames); err != nil {
+					wTxn.Discard()
+					return totalEdges, err
+				}
+				batchEdges++
+			}
+		}
+		if batchEdges > 0 {
+			if err := wTxn.Commit(ctx); err != nil {
+				wTxn.Discard()
+				return totalEdges, errors.Wrapf(err, "backfill facet index: commit batch for %s", edgeAttr)
+			}
+			totalEdges += batchEdges
+			GlobalMetrics.BackfillRowsTotal.Add(batchEdges)
+		} else {
+			wTxn.Discard()
+		}
+
+		if len(uids) < batchSize {
+			break
+		}
+	}
+	return totalEdges, nil
+}
+
+// BackfillCompositeIndexes idempotently builds composite index keys for all historical NodeRows
+// of `typeName` in bounded batches. If `indexName` is non-empty, only that composite index is built.
+func (s *Store) BackfillCompositeIndexes(
+	ctx context.Context,
+	ns uint32,
+	typeName string,
+	indexName string,
+	batchSize int,
+) (int64, error) {
+	if s == nil {
+		return 0, errors.New("native: store is nil")
+	}
+	typeID := flat.TypeNameToTypeID(typeName)
+	catSchema, ok := DefaultCatalog().GetSchema(ns, typeID)
+	if !ok || len(catSchema.CompositeIndexes) == 0 {
+		return 0, nil
+	}
+	if batchSize <= 0 {
+		batchSize = defaultBackfillBatchSize
+	}
+
+	prefix := flat.NodeTypePrefix(0, ns, typeID)
+	type rowEntry struct {
+		uid uint64
+		raw []byte
+	}
+
+	var totalRows int64
+	var lastUID uint64
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return totalRows, err
+		}
+		rTxn, cleanup := s.readKVTxn(ctx)
+		seekKey := prefix
+		if lastUID > 0 {
+			seekKey = flat.EncodeNodeKey(0, ns, typeID, lastUID+1)
+		}
+		it := rTxn.NewIterator(x.KVIterOpts{
+			Prefix:         prefix,
+			PrefetchValues: true,
+			PrefetchSize:   batchSize,
+			KeyOnly:        false,
+		})
+		batch := make([]rowEntry, 0, batchSize)
+		for it.Seek(seekKey); it.Valid() && len(batch) < batchSize; it.Next() {
+			k := it.Item().Key()
+			if len(k) != flat.NodeKeyLen || !bytes.HasPrefix(k, prefix) {
+				break
+			}
+			uid := binary.BigEndian.Uint64(k[11:19])
+			if lastUID > 0 && uid <= lastUID {
+				continue
+			}
+			val, err := it.Item().ValueCopy(nil)
+			if err == nil && len(val) > 0 {
+				batch = append(batch, rowEntry{uid: uid, raw: val})
+			}
+			lastUID = uid
+		}
+		it.Close()
+		cleanup()
+
+		if len(batch) == 0 {
+			break
+		}
+
+		wTxn := s.Begin(ns, true)
+		var batchRows int64
+		for _, entry := range batch {
+			_, rowMap := flat.DecodeNodeRowWithVersion(entry.raw)
+			if len(rowMap) == 0 {
+				continue
+			}
+			shardID := flat.CalculateShardID(entry.uid, 0)
+			if indexName == "" {
+				if err := writeCompositeIndexes(ctx, wTxn, shardID, typeName, typeID, entry.uid, rowMap); err != nil {
+					wTxn.Discard()
+					return totalRows, err
+				}
+				batchRows++
+			} else {
+				for _, cidx := range catSchema.CompositeIndexes {
+					if cidx.Name != indexName || cidx.State == FieldStateDeleteOnly {
+						continue
+					}
+					tupleBytes, valid, berr := buildCompositeTupleFromRow(ctx, ns, cidx, rowMap)
+					if berr != nil {
+						wTxn.Discard()
+						return totalRows, berr
+					}
+					if !valid {
+						continue
+					}
+					cAttrID := flat.CompositeAttrID(typeName, cidx.Name)
+					if err := s.engine.AddIndex(wTxn.kvTxn, shardID, ns, cAttrID, tupleBytes, entry.uid); err != nil {
+						wTxn.Discard()
+						return totalRows, err
+					}
+					if cidx.Unique {
+						uKey := flat.EncodeUniqueKey(0, ns, cAttrID, tupleBytes)
+						var uidBuf [8]byte
+						binary.BigEndian.PutUint64(uidBuf[:], entry.uid)
+						if err := wTxn.kvTxn.Set(uKey, uidBuf[:]); err != nil {
+							wTxn.Discard()
+							return totalRows, err
+						}
+					}
+					batchRows++
+				}
+			}
+		}
+
+		if batchRows > 0 {
+			if err := wTxn.Commit(ctx); err != nil {
+				wTxn.Discard()
+				return totalRows, errors.Wrapf(err, "backfill composite index: commit batch for %s", typeName)
+			}
+			totalRows += batchRows
+			GlobalMetrics.BackfillRowsTotal.Add(batchRows)
+		} else {
+			wTxn.Discard()
+		}
+
+		if len(batch) < batchSize {
+			break
+		}
+	}
+	return totalRows, nil
+}
