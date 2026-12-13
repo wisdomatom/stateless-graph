@@ -18,11 +18,11 @@ import (
 	"github.com/wisdomatom/stateless-graph/x"
 )
 
-type EmbedDgraph struct {
+type EmbedEngine struct {
 	closer *z.Closer
 }
 
-type DgraphServer struct {
+type StorageConfig struct {
 	Url            string   `toml:"url" mapstructure:"url"`
 	Host           string   `toml:"host" mapstructure:"host"`
 	Grpc           string   `toml:"grpc" mapstructure:"grpc"`
@@ -39,9 +39,9 @@ var (
 	badgerTuning = "compression=snappy; numgoroutines=32;"
 )
 
-// NewDgraphEmbed initializes the embedded native Flat Storage + TiKV/Badger engine
+// NewEmbedEngine initializes the embedded native Flat Storage + TiKV/Badger engine
 // with zero gRPC, zero bufconn, and zero DQL server overhead.
-func NewDgraphEmbed(conf DgraphServer) (*EmbedDgraph, error) {
+func NewEmbedEngine(conf StorageConfig) (*EmbedEngine, error) {
 	if len(conf.TiKVAddrs) == 0 && conf.EmbedDataDir != "" {
 		if err := os.MkdirAll(conf.EmbedDataDir, 0750); err != nil {
 			return nil, err
@@ -85,10 +85,10 @@ func NewDgraphEmbed(conf DgraphServer) (*EmbedDgraph, error) {
 	worker.StartRaftNodes(false)
 	x.UpdateHealthStatus(true)
 
-	return &EmbedDgraph{}, nil
+	return &EmbedEngine{}, nil
 }
 
-func (r *EmbedDgraph) Close() {
+func (r *EmbedEngine) Close() {
 	if r.closer != nil {
 		r.closer.Signal()
 	}

@@ -100,7 +100,7 @@ import (
 func main() {
 	// Leave TiKVAddrs empty for zero-dependency embedded BadgerDB,
 	// or pass []string{"127.0.0.1:2379"} for a distributed TiKV cluster.
-	ed, err := embeding.NewDgraphEmbed(embeding.Config{
+	ed, err := embeding.NewEmbedEngine(embeding.StorageConfig{
 		EmbedDataDir: "./data",
 		TiKVAddrs:    nil, // or []string{"127.0.0.1:2379"}
 	})
