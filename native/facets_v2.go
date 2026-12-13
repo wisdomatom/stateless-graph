@@ -508,6 +508,18 @@ func (s *Store) LookupFacetIndex(
 	edgeAttr, facetName, op string,
 	val1, val2 any,
 ) ([]uint64, error) {
+	return s.LookupFacetIndexLimit(ctx, ns, edgeAttr, facetName, op, val1, val2, 0)
+}
+
+// LookupFacetIndexLimit is like LookupFacetIndex, but when limit > 0 stops scanning
+// as soon as `limit` distinct source FromUIDs have been collected (O(log E + limit)).
+func (s *Store) LookupFacetIndexLimit(
+	ctx context.Context,
+	ns uint32,
+	edgeAttr, facetName, op string,
+	val1, val2 any,
+	limit int,
+) ([]uint64, error) {
 	fAttrID := FacetIndexAttrID(edgeAttr, facetName)
 	attrPrefix := flat.IndexAttrPrefix(0, ns, fAttrID)
 
@@ -515,8 +527,40 @@ func (s *Store) LookupFacetIndex(
 	defer cleanup()
 
 	var uids []uint64
+	var seen map[uint64]struct{}
+	if limit > 0 {
+		uids = make([]uint64, 0, limit)
+		seen = make(map[uint64]struct{}, limit)
+	}
+	addUID := func(u uint64) bool {
+		if seen != nil {
+			if _, ok := seen[u]; ok {
+				return false
+			}
+			seen[u] = struct{}{}
+			uids = append(uids, u)
+			return len(uids) >= limit
+		}
+		uids = append(uids, u)
+		return false
+	}
+
+	prefetchExact := 512
+	prefetchRange := 2048
+	if limit > 0 {
+		if p := limit * 4; p < prefetchExact {
+			if p < 64 {
+				p = 64
+			}
+			prefetchExact = p
+			prefetchRange = p
+		}
+	}
 
 	scanExactTuple := func(v any) error {
+		if limit > 0 && len(uids) >= limit {
+			return nil
+		}
 		tup, err := flat.EncodeCompositeTuple([]any{normalizeFacetVal(v)})
 		if err != nil {
 			return err
@@ -527,7 +571,7 @@ func (s *Store) LookupFacetIndex(
 		it := rTxn.NewIterator(x.KVIterOpts{
 			Prefix:         pfx,
 			PrefetchValues: false,
-			PrefetchSize:   512,
+			PrefetchSize:   prefetchExact,
 			KeyOnly:        true,
 		})
 		defer it.Close()
@@ -536,7 +580,9 @@ func (s *Store) LookupFacetIndex(
 			if len(k) != len(pfx)+16 || !bytes.HasPrefix(k, pfx) {
 				break
 			}
-			uids = append(uids, binary.BigEndian.Uint64(k[len(k)-16:len(k)-8]))
+			if addUID(binary.BigEndian.Uint64(k[len(k)-16 : len(k)-8])) {
+				break
+			}
 		}
 		return nil
 	}
@@ -619,7 +665,7 @@ func (s *Store) LookupFacetIndex(
 		it := rTxn.NewIterator(x.KVIterOpts{
 			Prefix:         attrPrefix,
 			PrefetchValues: false,
-			PrefetchSize:   2048,
+			PrefetchSize:   prefetchRange,
 			KeyOnly:        true,
 		})
 		defer it.Close()
@@ -641,7 +687,9 @@ func (s *Store) LookupFacetIndex(
 					break
 				}
 			}
-			uids = append(uids, binary.BigEndian.Uint64(k[len(k)-16:len(k)-8]))
+			if addUID(binary.BigEndian.Uint64(k[len(k)-16 : len(k)-8])) {
+				break
+			}
 		}
 
 	default:
