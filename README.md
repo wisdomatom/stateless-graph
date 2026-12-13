@@ -1,7 +1,7 @@
 # Stateless Graph
 
 [![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat&logo=go)](https://golang.org)
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE.txt)
 
 **Stateless Graph** is a cloud-native, **compute-storage decoupled** multi-model graph engine written in Go. It runs seamlessly from **zero-dependency embedded BadgerDB** (single binary) to **horizontally scalable distributed TiKV clusters** with full ACID Percolator transactions.
 
@@ -140,4 +140,4 @@ func main() {
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+Apache License 2.0. See [LICENSE.txt](LICENSE.txt).
