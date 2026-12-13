@@ -434,22 +434,6 @@ func (s *Store) KShortestPaths(ctx context.Context, ns uint32, opts ShortestPath
 		return edges, nil
 	}
 
-	getRevNeighbors := func(u uint64) ([]cachedEdge, error) {
-		adjMu.RLock()
-		edges, ok := revAdjCache[u]
-		adjMu.RUnlock()
-		if ok {
-			return edges, nil
-		}
-		if err := batchFetchRev([]uint64{u}); err != nil {
-			return nil, err
-		}
-		adjMu.RLock()
-		edges = revAdjCache[u]
-		adjMu.RUnlock()
-		return edges, nil
-	}
-
 	// Fast Path 1: Unweighted single shortest path -> Bidirectional Concurrent BFS (or Batched Forward BFS).
 	if opts.NumPaths == 1 && !needFacets && opts.MinWeight == 0 {
 		maxHops := opts.MaxDepth
@@ -472,7 +456,7 @@ func (s *Store) KShortestPaths(ctx context.Context, ns uint32, opts ShortestPath
 
 	// Fast Path 1b: Weighted / Facet-filtered single shortest path with reverse indexes -> Bidirectional Dijkstra!
 	if opts.NumPaths == 1 && needFacets && opts.MinWeight == 0 && allReversed {
-		res, err := runBidirectionalDijkstra(ctx, opts.FromUID, opts.ToUID, opts.MaxDepth, opts.MaxWeight, getNeighbors, getRevNeighbors)
+		res, err := runBidirectionalDijkstra(ctx, opts.FromUID, opts.ToUID, opts.MaxDepth, opts.MaxWeight, batchFetchOut, batchFetchRev, &adjMu, adjCache, revAdjCache)
 		if err != nil || res == nil {
 			return nil, err
 		}
@@ -743,13 +727,20 @@ type biDijkPrev struct {
 
 // runBidirectionalDijkstra executes optimal two-sided Dijkstra using KeyTypeEdge + KeyTypeReverse
 // (both carrying facets/weights), reducing search space from O(b^d) to O(2*b^(d/2)).
+// runBidirectionalDijkstra runs exact weighted Bidirectional Dijkstra using balanced frontier
+// selection (expanding the smaller priority queue) and speculative heap-top parallel prefetching
+// (batching up to 32 uncached frontier nodes into concurrent KV scans) to minimize TiKV RPC rounds
+// while preserving strict Dijkstra optimality.
 func runBidirectionalDijkstra(
 	ctx context.Context,
 	fromUID, toUID uint64,
 	maxDepth int,
 	maxWeight float64,
-	getOut func(uint64) ([]cachedEdge, error),
-	getIn func(uint64) ([]cachedEdge, error),
+	batchFetchOut func([]uint64) error,
+	batchFetchRev func([]uint64) error,
+	adjMu *sync.RWMutex,
+	adjCache map[uint64][]cachedEdge,
+	revAdjCache map[uint64][]cachedEdge,
 ) (*PathResult, error) {
 	fwdDist := map[uint64]float64{fromUID: 0}
 	bwdDist := map[uint64]float64{toUID: 0}
@@ -772,19 +763,113 @@ func runBidirectionalDijkstra(
 	var bestMeet uint64
 	found := false
 
-	for fwdPQ.Len() > 0 && bwdPQ.Len() > 0 {
+	const prefetchBatchMax = 32
+	const prefetchHeapScanMax = 64
+
+	fetchWithPrefetch := func(
+		uid uint64,
+		pq *biDijkHeap,
+		settled map[uint64]bool,
+		distMap map[uint64]float64,
+		otherMin float64,
+		cache map[uint64][]cachedEdge,
+		batchFetch func([]uint64) error,
+	) ([]cachedEdge, error) {
+		adjMu.RLock()
+		edges, ok := cache[uid]
+		adjMu.RUnlock()
+		if ok {
+			return edges, nil
+		}
+
+		// Collect cur.uid plus up to (prefetchBatchMax-1) promising uncached nodes from top of heap.
+		batch := make([]uint64, 1, prefetchBatchMax)
+		batch[0] = uid
+		seen := map[uint64]struct{}{uid: {}}
+
+		scanLim := len(*pq)
+		if scanLim > prefetchHeapScanMax {
+			scanLim = prefetchHeapScanMax
+		}
+		adjMu.RLock()
+		for i := 0; i < scanLim && len(batch) < prefetchBatchMax; i++ {
+			cand := (*pq)[i]
+			if cand.depth >= maxDepth || settled[cand.uid] || cand.dist > distMap[cand.uid] {
+				continue
+			}
+			if found && cand.dist+otherMin >= bestDist {
+				continue
+			}
+			if maxWeight > 0 && cand.dist+otherMin > maxWeight {
+				continue
+			}
+			if _, dup := seen[cand.uid]; dup {
+				continue
+			}
+			if _, cached := cache[cand.uid]; cached {
+				continue
+			}
+			seen[cand.uid] = struct{}{}
+			batch = append(batch, cand.uid)
+		}
+		adjMu.RUnlock()
+
+		if err := batchFetch(batch); err != nil {
+			// If speculative extra nodes tripped a budget guard, fall back to fetching only cur.uid.
+			if len(batch) > 1 {
+				adjMu.RLock()
+				edges, ok = cache[uid]
+				adjMu.RUnlock()
+				if ok {
+					return edges, nil
+				}
+				if singleErr := batchFetch([]uint64{uid}); singleErr != nil {
+					return nil, singleErr
+				}
+			} else {
+				return nil, err
+			}
+		}
+
+		adjMu.RLock()
+		edges = cache[uid]
+		adjMu.RUnlock()
+		return edges, nil
+	}
+
+	// Prune stale top entries so PQ.Len() and (*PQ)[0].dist stay accurate for balanced selection.
+	pruneTop := func(pq *biDijkHeap, settled map[uint64]bool, distMap map[uint64]float64) {
+		for pq.Len() > 0 {
+			top := (*pq)[0]
+			if settled[top.uid] || top.dist > distMap[top.uid] {
+				heap.Pop(pq)
+				continue
+			}
+			break
+		}
+	}
+
+	for {
+		pruneTop(fwdPQ, fwdSettled, fwdDist)
+		pruneTop(bwdPQ, bwdSettled, bwdDist)
+		if fwdPQ.Len() == 0 || bwdPQ.Len() == 0 {
+			break
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if found && (*fwdPQ)[0].dist+(*bwdPQ)[0].dist >= bestDist {
+		fwdMin := (*fwdPQ)[0].dist
+		bwdMin := (*bwdPQ)[0].dist
+		if found && fwdMin+bwdMin >= bestDist {
 			break
 		}
-		if maxWeight > 0 && (*fwdPQ)[0].dist+(*bwdPQ)[0].dist > maxWeight {
+		if maxWeight > 0 && fwdMin+bwdMin > maxWeight {
 			break
 		}
 
-		// Expand whichever frontier has the smaller minimum distance.
-		if (*fwdPQ)[0].dist <= (*bwdPQ)[0].dist {
+		// Balanced frontier selection: expand the side with fewer active candidates.
+		// Exactness is strictly guaranteed by the termination bound fwdMin + bwdMin >= bestDist.
+		if fwdPQ.Len() <= bwdPQ.Len() {
 			cur := heap.Pop(fwdPQ).(biDijkEntry)
 			if fwdSettled[cur.uid] || cur.dist > fwdDist[cur.uid] {
 				continue
@@ -793,13 +878,16 @@ func runBidirectionalDijkstra(
 			if cur.depth >= maxDepth {
 				continue
 			}
-			edges, err := getOut(cur.uid)
+			edges, err := fetchWithPrefetch(cur.uid, fwdPQ, fwdSettled, fwdDist, bwdMin, adjCache, batchFetchOut)
 			if err != nil {
 				return nil, err
 			}
 			for _, e := range edges {
 				nd := cur.dist + e.weight
 				if maxWeight > 0 && nd > maxWeight {
+					continue
+				}
+				if found && nd+bwdMin >= bestDist {
 					continue
 				}
 				if prev, ok := fwdDist[e.toUID]; !ok || nd < prev {
@@ -826,13 +914,16 @@ func runBidirectionalDijkstra(
 			if cur.depth >= maxDepth {
 				continue
 			}
-			edges, err := getIn(cur.uid)
+			edges, err := fetchWithPrefetch(cur.uid, bwdPQ, bwdSettled, bwdDist, fwdMin, revAdjCache, batchFetchRev)
 			if err != nil {
 				return nil, err
 			}
 			for _, e := range edges {
 				nd := cur.dist + e.weight
 				if maxWeight > 0 && nd > maxWeight {
+					continue
+				}
+				if found && fwdMin+nd >= bestDist {
 					continue
 				}
 				if prev, ok := bwdDist[e.toUID]; !ok || nd < prev {
