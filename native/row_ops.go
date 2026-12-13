@@ -721,39 +721,91 @@ func (s *Store) ScanTypeUIDRange(
 	return uids, nil
 }
 
-// DropType deletes all packed Node Row KVs for the given typeName in namespace ns.
-func (s *Store) DropType(ctx context.Context, ns uint32, typeName string) error {
-	typeID := flat.TypeNameToTypeID(typeName)
-	prefix := flat.NodeTypePrefix(0, ns, typeID)
-
-	txn := s.Begin(ns, true)
-	defer txn.Discard()
-
-	it := txn.kvTxn.NewIterator(x.KVIterOpts{
-		Prefix:         prefix,
-		PrefetchValues: false,
-		KeyOnly:        true,
-	})
-	var keys [][]byte
-	for it.Seek(prefix); it.Valid(); it.Next() {
-		k := it.Item().Key()
-		if !bytes.HasPrefix(k, prefix) {
-			break
-		}
-		cp := make([]byte, len(k))
-		copy(cp, k)
-		keys = append(keys, cp)
-	}
-	it.Close()
-	if len(keys) == 0 {
-		return nil
-	}
-	for _, k := range keys {
-		if err := txn.kvTxn.Delete(k); err != nil {
+// deletePrefixBatched removes all keys matching `prefix` in bounded 1024-key transactions
+// so dropping a type never exceeds TiKV transaction size limits.
+func (s *Store) deletePrefixBatched(ctx context.Context, ns uint32, prefix []byte) error {
+	const batchLimit = 1024
+	for {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
+		txn := s.Begin(ns, true)
+		it := txn.kvTxn.NewIterator(x.KVIterOpts{
+			Prefix:         prefix,
+			PrefetchValues: false,
+			PrefetchSize:   batchLimit,
+			KeyOnly:        true,
+		})
+		var keys [][]byte
+		for it.Seek(prefix); it.Valid() && len(keys) < batchLimit; it.Next() {
+			k := it.Item().Key()
+			if !bytes.HasPrefix(k, prefix) {
+				break
+			}
+			cp := make([]byte, len(k))
+			copy(cp, k)
+			keys = append(keys, cp)
+		}
+		it.Close()
+		if len(keys) == 0 {
+			txn.Discard()
+			return nil
+		}
+		for _, k := range keys {
+			if err := txn.kvTxn.Delete(k); err != nil {
+				txn.Discard()
+				return err
+			}
+		}
+		if err := txn.Commit(ctx); err != nil {
+			txn.Discard()
+			return err
+		}
+		if len(keys) < batchLimit {
+			return nil
+		}
 	}
-	return txn.Commit(ctx)
+}
+
+// DropType deletes all packed Node Row KVs plus any Catalog-registered secondary indexes
+// and UniqueKeys for `typeName` in namespace `ns` using bounded batches.
+func (s *Store) DropType(ctx context.Context, ns uint32, typeName string) error {
+	typeID := flat.TypeNameToTypeID(typeName)
+	if err := s.deletePrefixBatched(ctx, ns, flat.NodeTypePrefix(0, ns, typeID)); err != nil {
+		return err
+	}
+	if catSchema, ok := DefaultCatalog().GetSchema(ns, typeID); ok {
+		for _, f := range catSchema.Fields {
+			if f.Predicate == "" {
+				continue
+			}
+			attrID := flat.PredicateToAttrID(f.Predicate)
+			if len(f.Tokenizers) > 0 {
+				if err := s.deletePrefixBatched(ctx, ns, flat.IndexAttrPrefix(0, ns, attrID)); err != nil {
+					return err
+				}
+			}
+			if f.Unique {
+				uPfx := flat.EncodeUniqueKey(0, ns, attrID, nil)
+				if err := s.deletePrefixBatched(ctx, ns, uPfx); err != nil {
+					return err
+				}
+			}
+		}
+		for _, cidx := range catSchema.CompositeIndexes {
+			cAttrID := flat.CompositeAttrID(typeName, cidx.Name)
+			if err := s.deletePrefixBatched(ctx, ns, flat.IndexAttrPrefix(0, ns, cAttrID)); err != nil {
+				return err
+			}
+			if cidx.Unique {
+				uPfx := flat.EncodeUniqueKey(0, ns, cAttrID, nil)
+				if err := s.deletePrefixBatched(ctx, ns, uPfx); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // inferTypeNameFromAttr extracts "<TypeName>" from "<TypeName>.<fieldName>".
