@@ -52,6 +52,8 @@ type statsKey struct {
 	typeName string
 }
 
+const statsMissTTL = 60 * time.Second
+
 // StatsCache maintains bounded, O(hot-table) CBO statistics in memory.
 // Never iterates all schemas; safely supports 500,000+ tables with fixed memory & IO.
 type StatsCache struct {
@@ -61,6 +63,9 @@ type StatsCache struct {
 	dirtyMu sync.Mutex
 	dirty   map[statsKey]*atomic.Int64
 
+	missMu   sync.Mutex
+	lastMiss map[statsKey]time.Time
+
 	loadQueue chan statsKey
 	workerOn  atomic.Bool
 }
@@ -68,6 +73,7 @@ type StatsCache struct {
 var defaultStatsCache = &StatsCache{
 	tables:    make(map[statsKey]*TableStats, 64),
 	dirty:     make(map[statsKey]*atomic.Int64, 64),
+	lastMiss:  make(map[statsKey]time.Time, 64),
 	loadQueue: make(chan statsKey, statsLoadQueueCap),
 }
 
@@ -97,18 +103,38 @@ func (sc *StatsCache) RecordTableMutation(ns uint32, typeName string, delta int6
 	cnt.Add(delta)
 }
 
-// GetTableStats returns cached statistics for (ns, typeName) in O(1) with 0 IO on the hot path.
-// On cache miss, if the background worker is running, it enqueues a non-blocking lazy load.
-func (sc *StatsCache) GetTableStats(ns uint32, typeName string) *TableStats {
+func (sc *StatsCache) getCached(ns uint32, typeName string) *TableStats {
 	k := statsKey{ns: ns, typeName: typeName}
 	sc.mu.RLock()
 	st := sc.tables[k]
 	sc.mu.RUnlock()
+	return st
+}
+
+// GetTableStats returns cached statistics for (ns, typeName) in O(1) with 0 IO on the hot path.
+// On cache miss, if the background worker is running, it enqueues a deduplicated non-blocking lazy load
+// (throttled to at most once per statsMissTTL per missing table to prevent hot-loop KV polling).
+func (sc *StatsCache) GetTableStats(ns uint32, typeName string) *TableStats {
+	st := sc.getCached(ns, typeName)
 	if st == nil && sc.workerOn.Load() {
-		// Non-blocking enqueue: drop immediately if full (never blocks query hot path).
-		select {
-		case sc.loadQueue <- k:
-		default:
+		k := statsKey{ns: ns, typeName: typeName}
+		now := time.Now()
+		shouldEnqueue := false
+		sc.missMu.Lock()
+		if last, ok := sc.lastMiss[k]; !ok || now.Sub(last) >= statsMissTTL {
+			if len(sc.lastMiss) >= statsMaxCachedTables {
+				clear(sc.lastMiss)
+			}
+			sc.lastMiss[k] = now
+			shouldEnqueue = true
+		}
+		sc.missMu.Unlock()
+		if shouldEnqueue {
+			// Non-blocking enqueue: drop immediately if full (never blocks query hot path).
+			select {
+			case sc.loadQueue <- k:
+			default:
+			}
 		}
 	}
 	return st
@@ -131,6 +157,9 @@ func (sc *StatsCache) putTableStats(st *TableStats) {
 	}
 	sc.tables[k] = st
 	sc.mu.Unlock()
+	sc.missMu.Lock()
+	delete(sc.lastMiss, k)
+	sc.missMu.Unlock()
 }
 
 // EstimateEqRows estimates how many rows an equality predicate `rawAttr = val` will match.
@@ -376,12 +405,18 @@ func (s *Store) StartBackgroundStatsSync(
 			case <-ctx.Done():
 				return
 			case hotKey := <-defaultStatsCache.loadQueue:
-				if defaultStatsCache.GetTableStats(hotKey.ns, hotKey.typeName) != nil {
+				// Check cache without re-enqueueing (calling GetTableStats here caused an infinite self-enqueue loop!).
+				if defaultStatsCache.getCached(hotKey.ns, hotKey.typeName) != nil {
 					continue
 				}
 				tCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-				_, _ = s.LoadTableStatsFromKV(tCtx, hotKey.ns, hotKey.typeName)
+				loaded, _ := s.LoadTableStatsFromKV(tCtx, hotKey.ns, hotKey.typeName)
 				cancel()
+				if loaded == nil {
+					defaultStatsCache.missMu.Lock()
+					defaultStatsCache.lastMiss[hotKey] = time.Now()
+					defaultStatsCache.missMu.Unlock()
+				}
 			case <-ticker.C:
 				s.processDirtyTablesTick(ctx, holderID, resolveIndexedAttrs)
 			}
