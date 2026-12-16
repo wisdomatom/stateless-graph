@@ -320,19 +320,7 @@ func (s *Store) ScanIndexOrderedFilter(
 	if maxScanRows > 0 && batchSize > maxScanRows {
 		batchSize = maxScanRows
 	}
-	it := rTxn.NewIterator(x.KVIterOpts{
-		Prefix:         scanPrefix,
-		PrefetchValues: false,
-		PrefetchSize:   batchSize,
-		KeyOnly:        true,
-		IsReverse:      desc,
-	})
-	defer it.Close()
-
-	seekKey := scanPrefix
-	if desc {
-		seekKey = prefixUpperBound(scanPrefix)
-	}
+	nullPrefix := flat.IndexAttrPrefix(0, ns, flat.NullIndexAttrID(sortAttr))
 
 	GlobalMetrics.OrderDrivenScansTotal.Add(1)
 	var matched []uint64
@@ -377,31 +365,65 @@ func (s *Store) ScanIndexOrderedFilter(
 		return nil
 	}
 
-	for it.Seek(seekKey); it.Valid(); it.Next() {
-		if totalScanned&63 == 0 && ctx.Err() != nil {
-			return nil, ctx.Err()
+	scanSegment := func(pfx []byte, reverse bool) error {
+		if len(matched) >= needTotal {
+			return nil
 		}
-		k := it.Item().Key()
-		if len(k) < 20 || !bytes.HasPrefix(k, scanPrefix) {
-			break
+		it := rTxn.NewIterator(x.KVIterOpts{
+			Prefix:         pfx,
+			PrefetchValues: false,
+			PrefetchSize:   batchSize,
+			KeyOnly:        true,
+			IsReverse:      reverse,
+		})
+		defer it.Close()
+
+		seekKey := pfx
+		if reverse {
+			seekKey = prefixUpperBound(pfx)
 		}
-		totalScanned++
-		if maxScanRows > 0 && totalScanned > maxScanRows {
-			return nil, ErrScanBudgetExceeded
-		}
-		uid := binary.BigEndian.Uint64(k[len(k)-8:])
-		batchUIDs = append(batchUIDs, uid)
-		if len(batchUIDs) >= batchSize {
-			if err := flushBatch(); err != nil {
-				return nil, err
+		for it.Seek(seekKey); it.Valid(); it.Next() {
+			if totalScanned&63 == 0 && ctx.Err() != nil {
+				return ctx.Err()
 			}
-			if len(matched) >= needTotal {
+			k := it.Item().Key()
+			if len(k) < 20 || !bytes.HasPrefix(k, pfx) {
 				break
 			}
+			totalScanned++
+			if maxScanRows > 0 && totalScanned > maxScanRows {
+				return ErrScanBudgetExceeded
+			}
+			uid := binary.BigEndian.Uint64(k[len(k)-8:])
+			batchUIDs = append(batchUIDs, uid)
+			if len(batchUIDs) >= batchSize {
+				if err := flushBatch(); err != nil {
+					return err
+				}
+				if len(matched) >= needTotal {
+					break
+				}
+			}
 		}
+		if len(matched) < needTotal {
+			return flushBatch()
+		}
+		return nil
 	}
-	if len(matched) < needTotal {
-		if err := flushBatch(); err != nil {
+
+	// Match SQL / compareAnyVals NULL ordering: ASC -> NULLS FIRST, DESC -> NULLS LAST.
+	if !desc {
+		if err := scanSegment(nullPrefix, false); err != nil {
+			return nil, err
+		}
+		if err := scanSegment(scanPrefix, false); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := scanSegment(scanPrefix, true); err != nil {
+			return nil, err
+		}
+		if err := scanSegment(nullPrefix, false); err != nil {
 			return nil, err
 		}
 	}
@@ -414,6 +436,43 @@ func (s *Store) ScanIndexOrderedFilter(
 		matched = matched[:limit]
 	}
 	return matched, nil
+}
+
+// LookupIndexIsNull returns UIDs where an ordered-indexed scalar attribute is NULL
+// in O(log N + K) via the dedicated NullIndexAttrID KeyOnly index.
+func (s *Store) LookupIndexIsNull(ctx context.Context, ns uint32, rawAttr string, afterUID uint64, limit int) ([]uint64, error) {
+	rTxn, cleanup := s.readKVTxn(ctx)
+	defer cleanup()
+
+	pfx := flat.IndexAttrPrefix(0, ns, flat.NullIndexAttrID(rawAttr))
+	prefetch := 256
+	if limit > 0 && limit < prefetch {
+		prefetch = limit
+	}
+	it := rTxn.NewIterator(x.KVIterOpts{
+		Prefix:         pfx,
+		PrefetchValues: false,
+		PrefetchSize:   prefetch,
+		KeyOnly:        true,
+	})
+	defer it.Close()
+
+	var uids []uint64
+	for it.Seek(pfx); it.Valid(); it.Next() {
+		k := it.Item().Key()
+		if len(k) < 20 || !bytes.HasPrefix(k, pfx) {
+			break
+		}
+		uid := binary.BigEndian.Uint64(k[len(k)-8:])
+		if afterUID > 0 && uid <= afterUID {
+			continue
+		}
+		uids = append(uids, uid)
+		if limit > 0 && len(uids) >= limit {
+			break
+		}
+	}
+	return uids, nil
 }
 
 // ScanTypeUIDs scans UIDs belonging to `typeName` directly from packed Node Row keys (KeyOnly).

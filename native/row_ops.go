@@ -97,13 +97,26 @@ func (t *Txn) SetNodeRow(ctx context.Context, bctx *BatchWriteContext, typeName 
 		}
 	}
 
-	// Maintain composite indexes (if any declared on this type in Active Catalog).
-	if len(rowFields) > 0 {
-		if catSchema, ok := DefaultCatalog().GetSchema(t.ns, typeID); ok && len(catSchema.CompositeIndexes) > 0 {
-			rm := make(map[uint32]flat.RowField, len(rowFields))
-			for _, rf := range rowFields {
-				rm[rf.AttrID] = rf
+	// Maintain NULL index entries for omitted ordered-index scalar fields & composite indexes.
+	if catSchema, ok := DefaultCatalog().GetSchema(t.ns, typeID); ok {
+		rm := make(map[uint32]flat.RowField, len(rowFields))
+		for _, rf := range rowFields {
+			rm[rf.AttrID] = rf
+		}
+		for _, cf := range catSchema.Fields {
+			if cf.State == FieldStateDeleteOnly || cf.List || cf.Predicate == "" || !hasOrderedTokenizerNames(cf.Tokenizers) {
+				continue
 			}
+			if cf.ValueType == "uid" || cf.ValueType == "geo" || cf.ValueType == "float32vector" {
+				continue
+			}
+			if _, present := rm[flat.PredicateToAttrID(cf.Predicate)]; !present {
+				if err := t.store.engine.AddIndex(t.kvTxn, shardID, t.ns, flat.NullIndexAttrID(cf.Predicate), nullIndexToken, uid); err != nil {
+					return err
+				}
+			}
+		}
+		if len(catSchema.CompositeIndexes) > 0 {
 			if err := writeCompositeIndexes(ctx, t, shardID, typeName, typeID, uid, rm); err != nil {
 				return err
 			}
@@ -164,7 +177,8 @@ func (t *Txn) UpdateNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 		// Clean old indexes & UniqueKey for single-value packed fields.
 		if isPackedRowAttr(meta) {
 			rowModified = true
-			if oldRF, exists := rowMap[meta.attrID]; exists && meta.isIndexed && len(meta.tokenizers) > 0 {
+			oldRF, exists := rowMap[meta.attrID]
+			if exists && meta.isIndexed && len(meta.tokenizers) > 0 {
 				if oldSv, cerr := types.Convert(types.Val{Tid: types.TypeID(oldRF.ValType), Value: oldRF.ValBytes}, meta.schemaType); cerr == nil {
 					for _, tk := range meta.tokenizers {
 						if oldTokens, terr := tok.BuildTokens(oldSv.Value, tk); terr == nil {
@@ -181,7 +195,15 @@ func (t *Txn) UpdateNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 
 			if f.Value == nil {
 				delete(rowMap, meta.attrID)
+				if meta.isIndexed && hasOrderedTokenizer(meta.tokenizers) {
+					if err := t.store.engine.AddIndex(t.kvTxn, shardID, t.ns, flat.NullIndexAttrID(f.Attr), nullIndexToken, uid); err != nil {
+						return err
+					}
+				}
 				continue
+			}
+			if !exists && meta.isIndexed && hasOrderedTokenizer(meta.tokenizers) {
+				_ = t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, flat.NullIndexAttrID(f.Attr), nullIndexToken, uid)
 			}
 
 			typedVal, err := toTypedVal(f.Value, meta.schemaType)
@@ -333,7 +355,7 @@ func (t *Txn) DeleteNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 			continue
 		}
 		if isPackedRowAttr(meta) {
-			if rowMap != nil && meta.isIndexed && len(meta.tokenizers) > 0 {
+			if meta.isIndexed && len(meta.tokenizers) > 0 {
 				if rf, exists := rowMap[meta.attrID]; exists {
 					if sv, cerr := types.Convert(types.Val{Tid: types.TypeID(rf.ValType), Value: rf.ValBytes}, meta.schemaType); cerr == nil {
 						for _, tk := range meta.tokenizers {
@@ -347,6 +369,8 @@ func (t *Txn) DeleteNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 							}
 						}
 					}
+				} else if hasOrderedTokenizer(meta.tokenizers) {
+					_ = t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, flat.NullIndexAttrID(attr), nullIndexToken, uid)
 				}
 			}
 		} else if meta.isList {
@@ -784,6 +808,11 @@ func (s *Store) DropType(ctx context.Context, ns uint32, typeName string) error 
 				if err := s.deletePrefixBatched(ctx, ns, flat.IndexAttrPrefix(0, ns, attrID)); err != nil {
 					return err
 				}
+				if hasOrderedTokenizerNames(f.Tokenizers) {
+					if err := s.deletePrefixBatched(ctx, ns, flat.IndexAttrPrefix(0, ns, flat.NullIndexAttrID(f.Predicate))); err != nil {
+						return err
+					}
+				}
 			}
 			if f.Unique {
 				uPfx := flat.EncodeUniqueKey(0, ns, attrID, nil)
@@ -806,6 +835,29 @@ func (s *Store) DropType(ctx context.Context, ns uint32, typeName string) error 
 		}
 	}
 	return nil
+}
+
+var nullIndexToken = []byte{0x00}
+
+func hasOrderedTokenizer(tks []tok.Tokenizer) bool {
+	for _, tk := range tks {
+		switch tk.Identifier() {
+		case tok.IdentExact, tok.IdentInt, tok.IdentFloat, tok.IdentBool,
+			tok.IdentYear, tok.IdentMonth, tok.IdentDay, tok.IdentHour:
+			return true
+		}
+	}
+	return false
+}
+
+func hasOrderedTokenizerNames(names []string) bool {
+	for _, n := range names {
+		switch n {
+		case "exact", "int", "float", "bool", "year", "month", "day", "hour":
+			return true
+		}
+	}
+	return false
 }
 
 // inferTypeNameFromAttr extracts "<TypeName>" from "<TypeName>.<fieldName>".

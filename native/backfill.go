@@ -122,6 +122,14 @@ func (s *Store) BackfillFieldIndex(ctx context.Context, ns uint32, typeName stri
 				_, rowMap := flat.DecodeNodeRowWithVersion(entry.raw)
 				rf, exists := rowMap[attrID]
 				if !exists {
+					if hasOrderedTokenizer(tokenizers) {
+						if err := s.engine.AddIndex(wTxn.kvTxn, shardID, ns, flat.NullIndexAttrID(field.Predicate), nullIndexToken, entry.uid); err != nil {
+							wTxn.Discard()
+							return totalBackfilled, err
+						}
+						wroteAny = true
+						batchIndexed++
+					}
 					continue
 				}
 				sv, cerr := types.Convert(types.Val{Tid: types.TypeID(rf.ValType), Value: rf.ValBytes}, schemaType)

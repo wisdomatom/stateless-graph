@@ -24,6 +24,13 @@ func CompositeAttrID(typeName, indexName string) uint32 {
 	return farm.Fingerprint32([]byte("__cidx:" + typeName + "." + indexName))
 }
 
+// NullIndexAttrID derives a deterministic virtual AttrID for tracking NULL values
+// of an ordered scalar index so ASC/DESC index scans preserve NULL rows (NULLS FIRST / LAST)
+// and `isNull: true` can execute in O(log N + K) without altering existing value index keys.
+func NullIndexAttrID(predicate string) uint32 {
+	return farm.Fingerprint32([]byte("__nullidx:" + predicate))
+}
+
 // IndexAttrPrefix builds the 11-byte prefix for scanning all index keys of (shardID, ns, attrID).
 func IndexAttrPrefix(shardID uint16, ns uint32, attrID uint32) []byte {
 	buf := make([]byte, 11)
