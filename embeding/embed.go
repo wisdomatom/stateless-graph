@@ -30,9 +30,10 @@ type StorageConfig struct {
 	User           string   `toml:"user" mapstructure:"user"`
 	Password       string   `toml:"password" mapstructure:"password"`
 	Embed          bool     `toml:"embed" mapstructure:"embed"`
-	EmbedDataDir   string   `toml:"embed_data_dir" mapstructure:"embed_data_dir"`
-	TiKVAddrs      []string `toml:"tikv_addrs" mapstructure:"tikv_addrs"`
-	UseFlatStorage bool     `toml:"use_flat_storage" mapstructure:"use_flat_storage"`
+	EmbedDataDir         string   `toml:"embed_data_dir" mapstructure:"embed_data_dir" json:"embed_data_dir"`
+	TiKVAddrs            []string `toml:"tikv_addrs" mapstructure:"tikv_addrs" json:"tikv_addrs"`
+	UseFlatStorage       bool     `toml:"use_flat_storage" mapstructure:"use_flat_storage" json:"use_flat_storage"`
+	BadgerMemTableSizeMB int64    `toml:"badger_mem_table_size_mb" mapstructure:"badger_mem_table_size_mb" json:"badger_mem_table_size_mb"`
 }
 
 var (
@@ -66,6 +67,10 @@ func NewEmbedEngine(conf StorageConfig) (*EmbedEngine, error) {
 		WithSyncWrites(false).
 		WithInMemory(false).
 		WithLoggingLevel(badger.ERROR)
+
+	if conf.BadgerMemTableSizeMB > 0 {
+		x.WorkerConfig.Badger = x.WorkerConfig.Badger.WithMemTableSize(conf.BadgerMemTableSizeMB << 20)
+	}
 
 	if runtime.GOOS == "windows" {
 		x.WorkerConfig.Badger.ValueLogFileSize = 1024 * 1024 * 64
