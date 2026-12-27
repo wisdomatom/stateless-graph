@@ -637,6 +637,23 @@ func insertUidsTopKByScore[T c.Float](
 	return edges
 }
 
+// maxNeighborsForLevel returns the standard HNSW degree cap:
+// M0 = 2*M on the bottom layer (level == maxLevels-1) and M on upper layers,
+// bounded by efConstruction for compatibility with small-efConstruction tests.
+func (ph *persistentHNSW[T]) maxNeighborsForLevel(level int) int {
+	m := ph.maxNeighbors
+	if m <= 0 {
+		m = 16
+	}
+	if level == ph.maxLevels-1 {
+		m *= 2
+	}
+	if ph.efConstruction > 0 && m > ph.efConstruction {
+		m = ph.efConstruction
+	}
+	return m
+}
+
 // addNeighbors adds the neighbors of the given uuid to the given level.
 // It returns the edge created and the error if any.
 func (ph *persistentHNSW[T]) addNeighbors(ctx context.Context, tc *TxnCache,
@@ -690,8 +707,9 @@ func (ph *persistentHNSW[T]) addNeighbors(ctx context.Context, tc *TxnCache,
 				// Fall back to "append then truncate" after a cheap de-dupe.
 				allLayerEdges[level] = append(allLayerEdges[level], allLayerNeighbors[level]...)
 				allLayerEdges[level] = dedupeUidsPreserveOrder(allLayerEdges[level])
-				if len(allLayerEdges[level]) > ph.efConstruction {
-					allLayerEdges[level] = allLayerEdges[level][:ph.efConstruction]
+				maxM := ph.maxNeighborsForLevel(level)
+				if len(allLayerEdges[level]) > maxM {
+					allLayerEdges[level] = allLayerEdges[level][:maxM]
 				}
 				continue
 			}
@@ -722,7 +740,7 @@ func (ph *persistentHNSW[T]) addNeighbors(ctx context.Context, tc *TxnCache,
 			newUids = dst
 		}
 
-		allLayerEdges[level] = insertUidsTopKByScore(allLayerEdges[level], newUids, ph.efConstruction, ph.simType, getScore)
+		allLayerEdges[level] = insertUidsTopKByScore(allLayerEdges[level], newUids, ph.maxNeighborsForLevel(level), ph.simType, getScore)
 	}
 
 	// on every modification of the layer edges, add it to in mem map so you dont have to always be reading

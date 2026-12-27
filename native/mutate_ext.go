@@ -12,7 +12,6 @@ import (
 	"github.com/wisdomatom/stateless-graph/tok/hnsw"
 	"github.com/wisdomatom/stateless-graph/types"
 	"github.com/wisdomatom/stateless-graph/worker"
-	"github.com/wisdomatom/stateless-graph/x"
 )
 
 // DeleteEdge deletes a directed edge (and its reverse edge if configured in schema).
@@ -171,19 +170,17 @@ func (t *Txn) insertVectorHNSW(ctx context.Context, fullAttr string, uid uint64,
 	if err != nil {
 		return err
 	}
-	tc := hnsw.NewTxnCache(worker.NewFlatViTxn(t.kvTxn, 0), 0)
-	edges, err := indexer.Insert(ctx, tc, uid, inVec)
+	if t.hnswCache == nil {
+		t.hnswCache = hnsw.NewTxnCache(worker.NewFlatViTxn(t.kvTxn, 0), 0)
+	}
+	edges, err := indexer.Insert(ctx, t.hnswCache, uid, inVec)
 	if err != nil {
 		return err
 	}
-	for _, e := range edges {
-		ns64, rawAttr := x.ParseNamespaceAttr(e.Attr)
-		eAttrID := flat.PredicateToAttrID(rawAttr)
-		eShardID := flat.CalculateShardID(e.Entity, 0)
-		_ = t.store.engine.SetData(t.kvTxn, eShardID, uint32(ns64), eAttrID, e.Entity, 0, e.Value)
-	}
+	// Note: flatViTxn.AddMutation already persisted every HNSW edge into t.kvTxn;
+	// avoid redundant double-writes and defer cache invalidation until Commit().
 	if len(edges) > 0 {
-		DefaultVectorCache().InvalidateAll()
+		t.vectorDirty = true
 	}
 	return nil
 }

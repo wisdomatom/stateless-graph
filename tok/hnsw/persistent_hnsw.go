@@ -22,6 +22,7 @@ type persistentHNSW[T c.Float] struct {
 	maxLevels      int
 	efConstruction int
 	efSearch       int
+	maxNeighbors   int
 	pred           string
 	vecEntryKey    string
 	vecKey         string
@@ -96,6 +97,16 @@ func (ph *persistentHNSW[T]) applyOptions(o opt.Options) error {
 	ph.efSearch, _, err = opt.GetOpt(o, EfSearchOpt, 90)
 	if err != nil {
 		return err
+	}
+	ph.maxNeighbors, _, err = opt.GetOpt(o, MaxNeighborsOpt, 16)
+	if err != nil {
+		return err
+	}
+	if ph.maxNeighbors <= 0 {
+		ph.maxNeighbors = 16
+	}
+	if ph.efConstruction > 0 && ph.maxNeighbors > ph.efConstruction {
+		ph.maxNeighbors = ph.efConstruction
 	}
 	simType, foundSimType := opt.GetInterfaceOpt(o, MetricOpt)
 	if foundSimType {
@@ -629,6 +640,10 @@ func (ph *persistentHNSW[T]) insertHelper(ctx context.Context, tc *TxnCache,
 		entry = layerResult.bestNeighbor().index
 
 		nns := layerResult.neighbors
+		maxM := ph.maxNeighborsForLevel(level)
+		if len(nns) > maxM {
+			nns = nns[:maxM]
+		}
 		for i := range nns {
 			if inboundEdgesAllLayersMap[nns[i].index] == nil {
 				inboundEdgesAllLayersMap[nns[i].index] = make([][]uint64, ph.maxLevels)

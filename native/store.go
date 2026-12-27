@@ -16,6 +16,7 @@ import (
 	"github.com/wisdomatom/stateless-graph/schema"
 	"github.com/wisdomatom/stateless-graph/storage/flat"
 	"github.com/wisdomatom/stateless-graph/tok"
+	"github.com/wisdomatom/stateless-graph/tok/hnsw"
 	"github.com/wisdomatom/stateless-graph/types"
 	"github.com/wisdomatom/stateless-graph/worker"
 	"github.com/wisdomatom/stateless-graph/x"
@@ -50,9 +51,11 @@ type Txn struct {
 	kvTxn     x.KVTxn
 	ns        uint32
 	readTs    uint64
-	isWrite   bool
-	committed bool
-	discarded bool
+	isWrite     bool
+	committed   bool
+	discarded   bool
+	vectorDirty bool
+	hnswCache   *hnsw.TxnCache
 
 	rowCacheMu sync.Mutex
 	rowCache   map[string][]byte // Per-snapshot read-only NodeRow cache (unused for write txns)
@@ -173,7 +176,13 @@ func (t *Txn) Commit(ctx context.Context) error {
 		return nil
 	}
 	t.committed = true
-	return t.kvTxn.CommitAt(math.MaxUint64, nil)
+	if err := t.kvTxn.CommitAt(math.MaxUint64, nil); err != nil {
+		return err
+	}
+	if t.vectorDirty {
+		DefaultVectorCache().InvalidateAll()
+	}
+	return nil
 }
 
 // Discard aborts and releases the transaction if not yet committed.

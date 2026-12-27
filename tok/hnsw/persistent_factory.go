@@ -20,6 +20,7 @@ const (
 	MaxLevelsOpt      string = "maxLevels"
 	EfConstructionOpt string = "efConstruction"
 	EfSearchOpt       string = "efSearch"
+	MaxNeighborsOpt   string = "maxNeighbors"
 	MetricOpt         string = "metric"
 	Hnsw              string = "hnsw"
 )
@@ -66,7 +67,8 @@ func (hf *persistentIndexFactory[T]) AllowedOptions() opt.AllowedOptions {
 	retVal.AddIntOption(ExponentOpt).
 		AddIntOption(MaxLevelsOpt).
 		AddIntOption(EfConstructionOpt).
-		AddIntOption(EfSearchOpt)
+		AddIntOption(EfSearchOpt).
+		AddIntOption(MaxNeighborsOpt)
 	getSimFunc := func(optValue string) (any, error) {
 		if optValue != Euclidean && optValue != Cosine && optValue != DotProd {
 			return nil, errors.New(fmt.Sprintf("Can't create a vector index for %s", optValue))
