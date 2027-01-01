@@ -249,6 +249,9 @@ func (t *Txn) DeleteNode(ctx context.Context, bctx *BatchWriteContext, uid uint6
 				}
 			}
 			_ = t.store.engine.DeleteData(t.kvTxn, shardID, t.ns, meta.attrID, uid)
+			if meta.schemaType == types.VFloatID {
+				t.vectorDirty = true
+			}
 		}
 	}
 

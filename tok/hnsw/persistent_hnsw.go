@@ -210,7 +210,24 @@ func (ph *persistentHNSW[T]) searchPersistentLayer(
 		}
 		var eVec []T
 		improved := false
-		for _, currUid := range allLayerEdges[level] {
+		// Bridge expansion queue: if a neighbor's vector was deleted (len(eVec) == 0),
+		// never return it as a result, but traverse through its persisted __vector
+		// adjacency list (bounded hops) so graph connectivity and recall survive deletes.
+		type neighborItem struct {
+			uid        uint64
+			bridgeHops int
+		}
+		queue := make([]neighborItem, 0, len(allLayerEdges[level]))
+		for _, u := range allLayerEdges[level] {
+			queue = append(queue, neighborItem{uid: u, bridgeHops: 0})
+		}
+		var bridgeEdges [][]uint64
+		const maxBridgeHops = 2
+		const maxBridgeExpand = 64
+		bridgeExpanded := 0
+		for qi := 0; qi < len(queue); qi++ {
+			item := queue[qi]
+			currUid := item.uid
 			if r.indexVisited(currUid) {
 				continue
 			}
@@ -220,6 +237,17 @@ func (ph *persistentHNSW[T]) searchPersistentLayer(
 			// intentionally ignoring error -- we catch it
 			// indirectly via eVec == nil check.
 			if len(eVec) == 0 {
+				r.addToVisited(persistentHeapElement[T]{index: currUid, filteredOut: true})
+				if item.bridgeHops < maxBridgeHops && bridgeExpanded < maxBridgeExpand {
+					bridgeExpanded++
+					if bFound, bErr := ph.fillNeighborEdges(currUid, c, &bridgeEdges); bErr == nil && bFound && level < len(bridgeEdges) {
+						for _, nextUid := range bridgeEdges[level] {
+							if !r.indexVisited(nextUid) {
+								queue = append(queue, neighborItem{uid: nextUid, bridgeHops: item.bridgeHops + 1})
+							}
+						}
+					}
+				}
 				continue
 			}
 			currDist, err := ph.simType.distanceScore(eVec, query, ph.floatBits)

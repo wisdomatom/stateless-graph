@@ -392,6 +392,12 @@ func (t *Txn) DeleteNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 			_ = t.store.engine.DeleteAllData(t.kvTxn, shardID, t.ns, meta.attrID, uid)
 		} else {
 			_ = t.store.engine.DeleteData(t.kvTxn, shardID, t.ns, meta.attrID, uid)
+			if meta.schemaType == types.VFloatID {
+				// Keep the node's __vector adjacency list as a tombstone navigation bridge
+				// (reclaimed on BackfillFieldIndex), and invalidate the vector cache on Commit
+				// so deleted nodes are immediately invisible to HNSW search.
+				t.vectorDirty = true
+			}
 		}
 	}
 

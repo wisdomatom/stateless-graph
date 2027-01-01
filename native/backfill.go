@@ -54,6 +54,21 @@ func (s *Store) BackfillFieldIndex(ctx context.Context, ns uint32, typeName stri
 		return 0, nil
 	}
 
+	// For HNSW vector index rebuild/compaction, purge all stale graph keys
+	// (__vector, __vector_entry, __vector_dead) first so tombstone bridge edges
+	// from deleted nodes are completely reclaimed before rebuilding from live rows.
+	if hasHNSW && schemaType == types.VFloatID {
+		for _, suffix := range []string{"__vector", "__vector_entry", "__vector_dead"} {
+			if err := s.purgeAttrDataKeys(ctx, ns, field.Predicate+suffix, 500); err != nil {
+				return 0, err
+			}
+		}
+		DefaultVectorCache().InvalidateAll()
+		if batchSize > 50 {
+			batchSize = 50
+		}
+	}
+
 	type rowEntry struct {
 		uid uint64
 		raw []byte
@@ -519,4 +534,67 @@ func (s *Store) BackfillCompositeIndexes(
 		}
 	}
 	return totalRows, nil
+}
+
+// purgeAttrDataKeys deletes all Flat Storage DataKey entries for (ns, rawAttr) in bounded batches.
+// Used by HNSW backfill compaction to reclaim tombstone bridge adjacency lists before rebuilding.
+func (s *Store) purgeAttrDataKeys(ctx context.Context, ns uint32, rawAttr string, batchSize int) error {
+	if batchSize <= 0 {
+		batchSize = 500
+	}
+	attrID := flat.PredicateToAttrID(rawAttr)
+	prefix := make([]byte, 11)
+	binary.BigEndian.PutUint16(prefix[0:2], 0)
+	binary.BigEndian.PutUint32(prefix[2:6], ns)
+	prefix[6] = flat.KeyTypeData
+	binary.BigEndian.PutUint32(prefix[7:11], attrID)
+
+	var lastKey []byte
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rTxn, cleanup := s.readKVTxn(ctx)
+		seekKey := prefix
+		if len(lastKey) > 0 {
+			seekKey = append(append([]byte(nil), lastKey...), 0x00)
+		}
+		it := rTxn.NewIterator(x.KVIterOpts{
+			Prefix:       prefix,
+			KeyOnly:      true,
+			PrefetchSize: batchSize,
+		})
+		keys := make([][]byte, 0, batchSize)
+		for it.Seek(seekKey); it.Valid() && len(keys) < batchSize; it.Next() {
+			k := it.Item().Key()
+			if !bytes.HasPrefix(k, prefix) {
+				break
+			}
+			kCopy := append([]byte(nil), k...)
+			keys = append(keys, kCopy)
+			lastKey = kCopy
+		}
+		it.Close()
+		cleanup()
+
+		if len(keys) == 0 {
+			break
+		}
+
+		wTxn := s.Begin(ns, true)
+		for _, k := range keys {
+			if err := wTxn.kvTxn.Delete(k); err != nil {
+				wTxn.Discard()
+				return err
+			}
+		}
+		if err := wTxn.Commit(ctx); err != nil {
+			wTxn.Discard()
+			return err
+		}
+		if len(keys) < batchSize {
+			break
+		}
+	}
+	return nil
 }
