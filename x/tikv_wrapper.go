@@ -8,6 +8,7 @@ package x
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math"
 	"sync"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pkg/errors"
 	"github.com/tikv/client-go/v2/config"
+	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/txnkv"
@@ -473,6 +475,26 @@ func (tx *tikvTxn) SetWithDiscard(key, val []byte, meta byte) error {
 	return tx.SetWithMeta(key, val, meta)
 }
 
+func (tx *tikvTxn) SupportsLazyUnique() bool {
+	return tx.isWrite
+}
+
+// SetPresumeNotExists writes a key with TiKV Op_Insert assertion (SetPresumeKeyNotExists +
+// SetNeedConstraintCheckInPrewrite), allowing TiKV to check uniqueness atomically during
+// Prewrite/1PC without a prior BatchGet network round-trip.
+func (tx *tikvTxn) SetPresumeNotExists(key, val []byte) error {
+	tx.Lock()
+	defer tx.Unlock()
+	var buf []byte
+	if len(val) == 0 {
+		buf = emptyMetaValZero
+	} else {
+		buf = make([]byte, 2+len(val))
+		copy(buf[2:], val)
+	}
+	return tx.txn.GetMemBuffer().SetWithFlags(key, buf, kv.SetPresumeKeyNotExists, kv.SetNeedConstraintCheckInPrewrite)
+}
+
 func (tx *tikvTxn) SetEntry(e *badger.Entry) error {
 	return tx.SetWithMeta(e.Key, e.Value, e.UserMeta)
 }
@@ -490,6 +512,9 @@ func (tx *tikvTxn) CommitAt(commitTs uint64, callback func(error)) error {
 		activeTikvTxns.Delete(tx.ts)
 	}
 	err := tx.txn.Commit(context.Background())
+	if err != nil && tikverr.IsErrKeyExist(err) {
+		err = fmt.Errorf("%w: %v", ErrKeyAlreadyExists, err)
+	}
 	if callback != nil {
 		callback(err)
 	}

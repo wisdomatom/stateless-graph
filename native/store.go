@@ -416,7 +416,23 @@ func (t *Txn) BatchCheckAndReserveUnique(ctx context.Context, bctx *BatchWriteCo
 		}
 	}
 
-	// 1 single BatchGet RPC for all N unique values!
+	// Fast path on TiKV: use atomic Prewrite/1PC Op_Insert (SetPresumeKeyNotExists)
+	// to eliminate the separate BatchGet network round-trip on every unique insert.
+	if lu, ok := t.kvTxn.(x.LazyUniqueKVTxn); ok && lu.SupportsLazyUnique() {
+		for i, k := range keys {
+			if len(k) == 0 {
+				continue
+			}
+			var uidBuf [8]byte
+			binary.BigEndian.PutUint64(uidBuf[:], uids[i])
+			if err := lu.SetPresumeNotExists(k, uidBuf[:]); err != nil {
+				return -1, err
+			}
+		}
+		return -1, nil
+	}
+
+	// Fallback (BadgerDB / in-memory): 1 single BatchGet RPC for all N unique values.
 	existing, err := t.kvTxn.BatchGet(keys)
 	if err != nil {
 		return -1, err

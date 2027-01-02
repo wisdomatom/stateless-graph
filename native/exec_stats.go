@@ -117,6 +117,22 @@ func (t *statsKVTxn) Set(key, val []byte) error {
 	return t.KVTxn.Set(key, val)
 }
 
+func (t *statsKVTxn) SupportsLazyUnique() bool {
+	if lu, ok := t.KVTxn.(x.LazyUniqueKVTxn); ok {
+		return lu.SupportsLazyUnique()
+	}
+	return false
+}
+
+func (t *statsKVTxn) SetPresumeNotExists(key, val []byte) error {
+	t.stats.KVSets.Add(1)
+	t.stats.KVBytesWritten.Add(int64(len(key) + len(val)))
+	if lu, ok := t.KVTxn.(x.LazyUniqueKVTxn); ok {
+		return lu.SetPresumeNotExists(key, val)
+	}
+	return t.KVTxn.Set(key, val)
+}
+
 func (t *statsKVTxn) SetWithMeta(key, val []byte, meta byte) error {
 	t.stats.KVSets.Add(1)
 	t.stats.KVBytesWritten.Add(int64(len(key) + len(val)))

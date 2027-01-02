@@ -7,6 +7,7 @@ package x
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -367,6 +368,17 @@ type KVTxn interface {
 	NewIterator(opt KVIterOpts) KVIterator
 	// LockKeys acquires pessimistic locks on the given keys.
 	LockKeys(ctx context.Context, keys ...[]byte) error
+}
+
+// ErrKeyAlreadyExists is returned when a lazy unique assertion (Op_Insert) detects
+// that the key already exists in TiKV during Prewrite / 1PC commit.
+var ErrKeyAlreadyExists = errors.New("key already exists")
+
+// LazyUniqueKVTxn is optionally implemented by KV backends (e.g., TiKV) that can
+// atomically check key non-existence during Prewrite/1PC (Op_Insert) without a prior BatchGet RPC.
+type LazyUniqueKVTxn interface {
+	SupportsLazyUnique() bool
+	SetPresumeNotExists(key, val []byte) error
 }
 
 // KVItem is the interface for a single KV pair returned by Get or Iterator.
