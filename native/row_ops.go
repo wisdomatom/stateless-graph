@@ -430,23 +430,35 @@ func (t *Txn) DeleteNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 			}
 		} else if meta.isList {
 			if meta.isIndexed && len(meta.tokenizers) > 0 {
-				if valTypes, valBytesList, serr := t.store.engine.ScanData(t.kvTxn, shardID, t.ns, meta.attrID, uid); serr == nil {
-					for i, vb := range valBytesList {
-						if sv, cerr := types.Convert(types.Val{Tid: types.TypeID(valTypes[i]), Value: vb}, meta.schemaType); cerr == nil {
-							for _, tk := range meta.tokenizers {
-								if tokens, terr := tok.BuildTokens(sv.Value, tk); terr == nil {
-									for _, token := range tokens {
-										_ = t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid)
-									}
-								}
+				valTypes, valBytesList, serr := t.store.engine.ScanData(t.kvTxn, shardID, t.ns, meta.attrID, uid)
+				if serr != nil {
+					return serr
+				}
+				for i, vb := range valBytesList {
+					sv, cerr := types.Convert(types.Val{Tid: types.TypeID(valTypes[i]), Value: vb}, meta.schemaType)
+					if cerr != nil {
+						return cerr
+					}
+					for _, tk := range meta.tokenizers {
+						tokens, terr := tok.BuildTokens(sv.Value, tk)
+						if terr != nil {
+							return terr
+						}
+						for _, token := range tokens {
+							if err := t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid); err != nil {
+								return err
 							}
 						}
 					}
 				}
 			}
-			_ = t.store.engine.DeleteAllData(t.kvTxn, shardID, t.ns, meta.attrID, uid)
+			if err := t.store.engine.DeleteAllData(t.kvTxn, shardID, t.ns, meta.attrID, uid); err != nil {
+				return err
+			}
 		} else {
-			_ = t.store.engine.DeleteData(t.kvTxn, shardID, t.ns, meta.attrID, uid)
+			if err := t.store.engine.DeleteData(t.kvTxn, shardID, t.ns, meta.attrID, uid); err != nil {
+				return err
+			}
 			if meta.schemaType == types.VFloatID {
 				// Keep the node's __vector adjacency list as a tombstone navigation bridge
 				// (reclaimed on BackfillFieldIndex), and invalidate the vector cache on Commit
@@ -474,16 +486,22 @@ func (t *Txn) DeleteNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 		if err != nil {
 			continue
 		}
-		if it, serr := t.store.engine.ScanOutEdgesKeyOnly(t.kvTxn, shardID, t.ns, meta.attrID, uid, 0); serr == nil {
-			var toUIDs []uint64
-			for it.Next() {
-				toUIDs = append(toUIDs, it.Entry().ToUID)
+		it, serr := t.store.engine.ScanOutEdgesKeyOnly(t.kvTxn, shardID, t.ns, meta.attrID, uid, 0)
+		if serr != nil {
+			return serr
+		}
+		var toUIDs []uint64
+		for it.Next() {
+			toUIDs = append(toUIDs, it.Entry().ToUID)
+		}
+		it.Close()
+		for _, toUID := range toUIDs {
+			if err := t.store.engine.DeleteEdge(t.kvTxn, shardID, t.ns, meta.attrID, uid, toUID); err != nil {
+				return err
 			}
-			it.Close()
-			for _, toUID := range toUIDs {
-				_ = t.store.engine.DeleteEdge(t.kvTxn, shardID, t.ns, meta.attrID, uid, toUID)
-				if meta.isReversed {
-					_ = t.store.engine.DeleteReverseEdge(t.kvTxn, flat.CalculateShardID(toUID, 0), t.ns, meta.attrID, toUID, uid)
+			if meta.isReversed {
+				if err := t.store.engine.DeleteReverseEdge(t.kvTxn, flat.CalculateShardID(toUID, 0), t.ns, meta.attrID, toUID, uid); err != nil {
+					return err
 				}
 			}
 		}

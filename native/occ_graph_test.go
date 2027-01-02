@@ -296,3 +296,95 @@ func TestLocalOCCListFieldConcurrentMutationConflict(t *testing.T) {
 	require.NoError(t, txnA.Commit(ctx))
 	require.ErrorIs(t, txnB.Commit(ctx), ErrTxnConflict)
 }
+
+// TestLocalOCCNodeDeleteVsConcurrentEdgeAddNoOrphanEdge verifies that concurrent
+// DeleteNodeRow and SetEdgeWithFacets conflict in BOTH commit orders and for BOTH
+// source-node and target-node deletion, preventing orphan edges.
+func TestLocalOCCNodeDeleteVsConcurrentEdgeAddNoOrphanEdge(t *testing.T) {
+	cases := []struct {
+		name            string
+		deleteTarget    bool
+		edgeCommitsFirst bool
+	}{
+		{"DeleteSource_EdgeFirst", false, true},
+		{"DeleteSource_DeleteFirst", false, false},
+		{"DeleteTarget_EdgeFirst", true, true},
+		{"DeleteTarget_DeleteFirst", true, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTempBadgerStore(t)
+			ctx := context.Background()
+			ns := uint32(0)
+
+			typeName := "OrphanNode"
+			nameAttr := "OrphanNode.name"
+			edgeAttr := "OrphanNode.links"
+			schema.State().Set(x.NamespaceAttr(uint64(ns), nameAttr), &pb.SchemaUpdate{
+				Predicate: x.NamespaceAttr(uint64(ns), nameAttr),
+				ValueType: pb.Posting_STRING,
+			})
+			schema.State().Set(x.NamespaceAttr(uint64(ns), edgeAttr), &pb.SchemaUpdate{
+				Predicate: x.NamespaceAttr(uint64(ns), edgeAttr),
+				ValueType: pb.Posting_UID,
+				Directive: pb.SchemaUpdate_REVERSE,
+			})
+
+			// Seed nodes A (uid=10) and B (uid=20).
+			seed := store.Begin(ns, true)
+			bctx := NewBatchWriteContext(ns)
+			require.NoError(t, seed.SetNodeRow(ctx, bctx, typeName, 10, []ScalarField{{Attr: nameAttr, Value: "A"}}))
+			require.NoError(t, seed.SetNodeRow(ctx, bctx, typeName, 20, []ScalarField{{Attr: nameAttr, Value: "B"}}))
+			require.NoError(t, seed.Commit(ctx))
+
+			delUID := uint64(10)
+			if tc.deleteTarget {
+				delUID = 20
+			}
+
+			txnD := store.Begin(ns, true)
+			txnE := store.Begin(ns, true)
+			defer txnD.Discard()
+			defer txnE.Discard()
+
+			require.NoError(t, txnD.DeleteNodeRow(ctx, NewBatchWriteContext(ns), typeName, delUID, []string{nameAttr}, []string{edgeAttr}))
+			require.NoError(t, txnE.SetEdgeWithFacets(ctx, NewBatchWriteContext(ns), 10, 20, edgeAttr, map[string]any{"w": int64(1)}, []string{"w"}))
+
+			if tc.edgeCommitsFirst {
+				require.NoError(t, txnE.Commit(ctx))
+				require.ErrorIs(t, txnD.Commit(ctx), ErrTxnConflict)
+			} else {
+				require.NoError(t, txnD.Commit(ctx))
+				require.ErrorIs(t, txnE.Commit(ctx), ErrTxnConflict)
+			}
+		})
+	}
+}
+
+// TestLocalOCCConcurrentDistinctEdgesSameHubNoFalseConflict verifies that two concurrent
+// transactions adding distinct edges (A->B and A->C) on the same hub node A both succeed
+// with zero false conflict under the 2-token OCC design.
+func TestLocalOCCConcurrentDistinctEdgesSameHubNoFalseConflict(t *testing.T) {
+	store := newTempBadgerStore(t)
+	ctx := context.Background()
+	ns := uint32(0)
+
+	edgeAttr := "Hub.links"
+	schema.State().Set(x.NamespaceAttr(uint64(ns), edgeAttr), &pb.SchemaUpdate{
+		Predicate: x.NamespaceAttr(uint64(ns), edgeAttr),
+		ValueType: pb.Posting_UID,
+		Directive: pb.SchemaUpdate_REVERSE,
+	})
+
+	txn1 := store.Begin(ns, true)
+	txn2 := store.Begin(ns, true)
+	defer txn1.Discard()
+	defer txn2.Discard()
+
+	require.NoError(t, txn1.SetEdgeWithFacets(ctx, NewBatchWriteContext(ns), 100, 201, edgeAttr, nil, nil))
+	require.NoError(t, txn2.SetEdgeWithFacets(ctx, NewBatchWriteContext(ns), 100, 202, edgeAttr, nil, nil))
+
+	require.NoError(t, txn1.Commit(ctx))
+	require.NoError(t, txn2.Commit(ctx))
+}

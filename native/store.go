@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"math"
+	"sort"
 	"sync"
 	"time"
 
@@ -61,11 +62,16 @@ type Txn struct {
 	// Per-transaction Optimistic Concurrency Control (OCC) state, active only on local
 	// BadgerDB where DetectConflicts is disabled. Eliminates deadlocks from incremental
 	// lock acquisition and automatically tracks all KV mutations via localOCCKVTxn.
-	occ          *localOCCTracker
-	occReadVer   uint64
-	occActive    bool
-	occWriteKeys map[uint64]struct{}
-	occUniqKeys  map[uint64]struct{}
+	occ           *localOCCTracker
+	occReadVer    uint64
+	occActive     bool
+	occWriteKeys  map[uint64]struct{}
+	occUniqKeys   map[uint64]struct{}
+	occReadKeys   map[uint64]struct{}
+	occNotifyKeys map[uint64]struct{}
+
+	// TiKV distributed referential-integrity lifecycle UIDs locked via optimistic Op_Lock on Commit.
+	tikvLifecycleUIDs map[uint64]struct{}
 
 	rowCacheMu sync.Mutex
 	rowCache   map[string][]byte // Per-snapshot read-only NodeRow cache (unused for write txns)
@@ -175,42 +181,203 @@ func (t *Txn) trackLocalUniqueKeys(keys ...[]byte) {
 	}
 }
 
+func (t *Txn) trackLocalReadKeyFP(fp uint64) {
+	if t == nil || !t.occActive {
+		return
+	}
+	if t.occReadKeys == nil {
+		t.occReadKeys = make(map[uint64]struct{}, 4)
+	}
+	t.occReadKeys[fp] = struct{}{}
+}
+
+func (t *Txn) trackLocalNotifyKeyFP(fp uint64) {
+	if t == nil || !t.occActive {
+		return
+	}
+	if t.occNotifyKeys == nil {
+		t.occNotifyKeys = make(map[uint64]struct{}, 4)
+	}
+	t.occNotifyKeys[fp] = struct{}{}
+}
+
+func (t *Txn) trackLocalWriteKeyFP(fp uint64) {
+	if t == nil || !t.occActive {
+		return
+	}
+	if t.occWriteKeys == nil {
+		t.occWriteKeys = make(map[uint64]struct{}, 8)
+	}
+	t.occWriteKeys[fp] = struct{}{}
+}
+
+func occNodeLifecycleFP(ns uint32, uid uint64) uint64 {
+	var buf [13]byte
+	buf[0] = 0xFE
+	binary.BigEndian.PutUint32(buf[1:5], ns)
+	binary.BigEndian.PutUint64(buf[5:13], uid)
+	return farm.Fingerprint64(buf[:])
+}
+
+func occNodeEdgeActivityFP(ns uint32, uid uint64) uint64 {
+	var buf [13]byte
+	buf[0] = 0xFD
+	binary.BigEndian.PutUint32(buf[1:5], ns)
+	binary.BigEndian.PutUint64(buf[5:13], uid)
+	return farm.Fingerprint64(buf[:])
+}
+
+func encodeTiKVLifecycleKey(ns uint32, uid uint64) []byte {
+	buf := make([]byte, 15)
+	shardID := flat.CalculateShardID(uid, 0)
+	binary.BigEndian.PutUint16(buf[0:2], shardID)
+	binary.BigEndian.PutUint32(buf[2:6], ns)
+	buf[6] = 0x07 // KeyTypeLifecycle (optimistic Op_Lock key only; never stores payload)
+	binary.BigEndian.PutUint64(buf[7:15], uid)
+	return buf
+}
+
 // localOCCKVTxn wraps a local BadgerDB write KVTxn to automatically record every
 // mutated key (NodeRow, Edge, ReverseEdge, EdgeFacet, ListData, Index, UniqueKey)
-// into the transaction's OCC write set with zero blind spots.
+// into the transaction's OCC sets, plus 2-token graph referential integrity
+// (lifecycle + edgeActivity) so concurrent node-delete and edge-add never create orphan edges.
 type localOCCKVTxn struct {
 	x.KVTxn
 	txn *Txn
 }
 
-func (w *localOCCKVTxn) trackKey(key []byte) {
+func (w *localOCCKVTxn) trackWrite(key []byte) {
 	if len(key) >= flat.HeaderLen && key[6] == flat.KeyTypeUnique {
 		w.txn.trackLocalUniqueKeys(key)
-	} else {
-		w.txn.trackLocalNodeKey(key)
+		return
+	}
+	w.txn.trackLocalNodeKey(key)
+	// Edge creation/update depends on both endpoint nodes staying alive (lifecycle read)
+	// and notifies any concurrent node deletion on either endpoint (edgeActivity notify).
+	if len(key) == flat.EdgeKeyLen && key[6] == flat.KeyTypeEdge {
+		ns := binary.BigEndian.Uint32(key[2:6])
+		fromUID := binary.BigEndian.Uint64(key[11:19])
+		toUID := binary.BigEndian.Uint64(key[19:27])
+		w.txn.trackLocalReadKeyFP(occNodeLifecycleFP(ns, fromUID))
+		w.txn.trackLocalReadKeyFP(occNodeLifecycleFP(ns, toUID))
+		w.txn.trackLocalNotifyKeyFP(occNodeEdgeActivityFP(ns, fromUID))
+		w.txn.trackLocalNotifyKeyFP(occNodeEdgeActivityFP(ns, toUID))
+	}
+}
+
+func (w *localOCCKVTxn) trackDelete(key []byte) {
+	if len(key) >= flat.HeaderLen && key[6] == flat.KeyTypeUnique {
+		w.txn.trackLocalUniqueKeys(key)
+		return
+	}
+	w.txn.trackLocalNodeKey(key)
+	// Node deletion writes lifecycle(uid) exclusively and checks edgeActivity(uid)
+	// so any concurrent edge attached to/from uid conflicts in either commit order.
+	if len(key) == flat.NodeKeyLen && key[6] == flat.KeyTypeNode {
+		ns := binary.BigEndian.Uint32(key[2:6])
+		uid := binary.BigEndian.Uint64(key[11:19])
+		w.txn.trackLocalWriteKeyFP(occNodeLifecycleFP(ns, uid))
+		w.txn.trackLocalReadKeyFP(occNodeEdgeActivityFP(ns, uid))
 	}
 }
 
 func (w *localOCCKVTxn) Set(key, val []byte) error {
-	w.trackKey(key)
+	w.trackWrite(key)
 	return w.KVTxn.Set(key, val)
 }
 
 func (w *localOCCKVTxn) SetWithMeta(key, val []byte, meta byte) error {
-	w.trackKey(key)
+	w.trackWrite(key)
 	return w.KVTxn.SetWithMeta(key, val, meta)
+}
+
+func (w *localOCCKVTxn) SetWithDiscard(key, val []byte, meta byte) error {
+	w.trackWrite(key)
+	return w.KVTxn.SetWithDiscard(key, val, meta)
 }
 
 func (w *localOCCKVTxn) SetEntry(e *badger.Entry) error {
 	if e != nil {
-		w.trackKey(e.Key)
+		w.trackWrite(e.Key)
 	}
 	return w.KVTxn.SetEntry(e)
 }
 
 func (w *localOCCKVTxn) Delete(key []byte) error {
-	w.trackKey(key)
+	w.trackDelete(key)
 	return w.KVTxn.Delete(key)
+}
+
+// tikvIntegrityKVTxn wraps a TiKV write KVTxn to collect endpoint UIDs touched by
+// edge writes and node deletions, locking their canonical LifecycleKeys via optimistic
+// Op_Lock (zero extra RTT, piggybacked on Prewrite/1PC) at Commit time.
+type tikvIntegrityKVTxn struct {
+	x.KVTxn
+	txn *Txn
+}
+
+func (w *tikvIntegrityKVTxn) recordUID(uid uint64) {
+	if uid == 0 {
+		return
+	}
+	if w.txn.tikvLifecycleUIDs == nil {
+		w.txn.tikvLifecycleUIDs = make(map[uint64]struct{}, 4)
+	}
+	w.txn.tikvLifecycleUIDs[uid] = struct{}{}
+}
+
+func (w *tikvIntegrityKVTxn) trackWrite(key []byte) {
+	if len(key) == flat.EdgeKeyLen && key[6] == flat.KeyTypeEdge {
+		w.recordUID(binary.BigEndian.Uint64(key[11:19]))
+		w.recordUID(binary.BigEndian.Uint64(key[19:27]))
+	}
+}
+
+func (w *tikvIntegrityKVTxn) trackDelete(key []byte) {
+	if len(key) == flat.NodeKeyLen && key[6] == flat.KeyTypeNode {
+		w.recordUID(binary.BigEndian.Uint64(key[11:19]))
+	}
+}
+
+func (w *tikvIntegrityKVTxn) Set(key, val []byte) error {
+	w.trackWrite(key)
+	return w.KVTxn.Set(key, val)
+}
+
+func (w *tikvIntegrityKVTxn) SetWithMeta(key, val []byte, meta byte) error {
+	w.trackWrite(key)
+	return w.KVTxn.SetWithMeta(key, val, meta)
+}
+
+func (w *tikvIntegrityKVTxn) SetWithDiscard(key, val []byte, meta byte) error {
+	w.trackWrite(key)
+	return w.KVTxn.SetWithDiscard(key, val, meta)
+}
+
+func (w *tikvIntegrityKVTxn) SetEntry(e *badger.Entry) error {
+	if e != nil {
+		w.trackWrite(e.Key)
+	}
+	return w.KVTxn.SetEntry(e)
+}
+
+func (w *tikvIntegrityKVTxn) Delete(key []byte) error {
+	w.trackDelete(key)
+	return w.KVTxn.Delete(key)
+}
+
+func (w *tikvIntegrityKVTxn) SupportsLazyUnique() bool {
+	if lu, ok := w.KVTxn.(x.LazyUniqueKVTxn); ok {
+		return lu.SupportsLazyUnique()
+	}
+	return false
+}
+
+func (w *tikvIntegrityKVTxn) SetPresumeNotExists(key, val []byte) error {
+	if lu, ok := w.KVTxn.(x.LazyUniqueKVTxn); ok {
+		return lu.SetPresumeNotExists(key, val)
+	}
+	return w.KVTxn.Set(key, val)
 }
 
 // pickUniqueTokenizer selects the deterministic equality tokenizer for a @uni predicate
@@ -314,12 +481,16 @@ func (s *Store) Begin(ns uint32, update bool) *Txn {
 		ns:      ns,
 		isWrite: update,
 	}
-	if update && !txn.isTiKVBackend() {
-		if occ := getLocalOCC(s.db); occ != nil {
-			txn.occ = occ
-			txn.occReadVer = occ.beginWrite()
-			txn.occActive = true
-			txn.kvTxn = &localOCCKVTxn{KVTxn: kvTxn, txn: txn}
+	if update {
+		if !txn.isTiKVBackend() {
+			if occ := getLocalOCC(s.db); occ != nil {
+				txn.occ = occ
+				txn.occReadVer = occ.beginWrite()
+				txn.occActive = true
+				txn.kvTxn = &localOCCKVTxn{KVTxn: kvTxn, txn: txn}
+			}
+		} else {
+			txn.kvTxn = &tikvIntegrityKVTxn{KVTxn: kvTxn, txn: txn}
 		}
 	}
 	return txn
@@ -385,18 +556,29 @@ func (t *Txn) Commit(ctx context.Context) error {
 				return ErrTxnConflict
 			}
 		}
+		for fp := range t.occReadKeys {
+			if v, ok := o.keyVer[fp]; ok && v > t.occReadVer {
+				o.releaseReadVerLocked(t.occReadVer)
+				o.mu.Unlock()
+				t.kvTxn.Discard()
+				return ErrTxnConflict
+			}
+		}
 		if err := t.kvTxn.CommitAt(math.MaxUint64, nil); err != nil {
 			o.releaseReadVerLocked(t.occReadVer)
 			o.mu.Unlock()
 			return err
 		}
-		if len(t.occUniqKeys) > 0 || len(t.occWriteKeys) > 0 {
+		if len(t.occUniqKeys) > 0 || len(t.occWriteKeys) > 0 || len(t.occNotifyKeys) > 0 {
 			o.ver++
 			curVer := o.ver
 			for fp := range t.occUniqKeys {
 				o.keyVer[fp] = curVer
 			}
 			for fp := range t.occWriteKeys {
+				o.keyVer[fp] = curVer
+			}
+			for fp := range t.occNotifyKeys {
 				o.keyVer[fp] = curVer
 			}
 			o.pruneLocked()
@@ -407,6 +589,27 @@ func (t *Txn) Commit(ctx context.Context) error {
 			DefaultVectorCache().InvalidateAll()
 		}
 		return nil
+	}
+	// On TiKV, piggyback optimistic Op_Lock on canonical node LifecycleKeys (sorted ascending)
+	// so concurrent node deletion and edge insertion conflict atomically in Prewrite/1PC.
+	if len(t.tikvLifecycleUIDs) > 0 {
+		uids := make([]uint64, 0, len(t.tikvLifecycleUIDs))
+		for u := range t.tikvLifecycleUIDs {
+			uids = append(uids, u)
+		}
+		sort.Slice(uids, func(i, j int) bool { return uids[i] < uids[j] })
+		keys := make([][]byte, len(uids))
+		for i, u := range uids {
+			keys[i] = encodeTiKVLifecycleKey(t.ns, u)
+		}
+		lockCtx := ctx
+		if lockCtx == nil {
+			lockCtx = context.Background()
+		}
+		if err := t.kvTxn.LockKeys(lockCtx, keys...); err != nil {
+			t.kvTxn.Discard()
+			return err
+		}
 	}
 	if err := t.kvTxn.CommitAt(math.MaxUint64, nil); err != nil {
 		return err
