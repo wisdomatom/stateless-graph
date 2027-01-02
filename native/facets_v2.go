@@ -488,15 +488,83 @@ func (t *Txn) DeleteAllOutEdgesWithFacets(
 	toUIDs := make([]uint64, 0, len(recs))
 	for _, r := range recs {
 		toUIDs = append(toUIDs, r.toUID)
-		_ = t.deleteFacetIndexEntries(rawAttr, fromUID, r.toUID, r.facets, indexedFacets)
+		if err := t.deleteFacetIndexEntries(rawAttr, fromUID, r.toUID, r.facets, indexedFacets); err != nil {
+			return nil, err
+		}
 		if err := t.store.engine.DeleteEdge(t.kvTxn, shardID, t.ns, meta.attrID, fromUID, r.toUID); err != nil {
 			return nil, err
 		}
 		if meta.isReversed {
-			_ = t.store.engine.DeleteReverseEdge(t.kvTxn, flat.CalculateShardID(r.toUID, 0), t.ns, meta.attrID, r.toUID, fromUID)
+			if err := t.store.engine.DeleteReverseEdge(t.kvTxn, flat.CalculateShardID(r.toUID, 0), t.ns, meta.attrID, r.toUID, fromUID); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return toUIDs, nil
+}
+
+// DeleteAllInEdgesWithFacets deletes all incoming edges of rawAttr pointing to toUID
+// (using the physical reverse edge index), cleaning up forward edges, reverse edges,
+// and any indexed facets within the current transaction.
+func (t *Txn) DeleteAllInEdgesWithFacets(
+	ctx context.Context,
+	bctx *BatchWriteContext,
+	toUID uint64,
+	rawAttr string,
+	indexedFacets []string,
+) ([]uint64, error) {
+	meta, err := bctx.getMeta(ctx, rawAttr)
+	if err != nil {
+		return nil, err
+	}
+	if !meta.isReversed {
+		return nil, nil
+	}
+	revShard := flat.CalculateShardID(toUID, 0)
+	type inEdgeRec struct {
+		fromUID uint64
+		facets  map[string]any
+	}
+	var recs []inEdgeRec
+	if len(indexedFacets) > 0 {
+		it, err := t.store.engine.ScanInEdges(t.kvTxn, revShard, t.ns, meta.attrID, toUID)
+		if err != nil {
+			return nil, err
+		}
+		for it.Next() {
+			ent := it.Entry()
+			// In ReverseKey(toUID, fromUID), ent.ToUID holds the source node fromUID.
+			recs = append(recs, inEdgeRec{fromUID: ent.ToUID, facets: DecodeFacetsBytes(ent.Facets)})
+		}
+		it.Close()
+	} else {
+		it, err := t.store.engine.ScanInEdgesKeyOnly(t.kvTxn, revShard, t.ns, meta.attrID, toUID, 0)
+		if err != nil {
+			return nil, err
+		}
+		for it.Next() {
+			ent := it.Entry()
+			recs = append(recs, inEdgeRec{fromUID: ent.ToUID})
+		}
+		it.Close()
+	}
+
+	fromUIDs := make([]uint64, 0, len(recs))
+	for _, r := range recs {
+		fromUIDs = append(fromUIDs, r.fromUID)
+		if len(indexedFacets) > 0 {
+			if err := t.deleteFacetIndexEntries(rawAttr, r.fromUID, toUID, r.facets, indexedFacets); err != nil {
+				return nil, err
+			}
+		}
+		if err := t.store.engine.DeleteEdge(t.kvTxn, flat.CalculateShardID(r.fromUID, 0), t.ns, meta.attrID, r.fromUID, toUID); err != nil {
+			return nil, err
+		}
+		if err := t.store.engine.DeleteReverseEdge(t.kvTxn, revShard, t.ns, meta.attrID, toUID, r.fromUID); err != nil {
+			return nil, err
+		}
+	}
+	return fromUIDs, nil
 }
 
 // LookupFacetIndex queries an opt-in indexed edge facet in O(log E + K) using a pure KeyOnly
