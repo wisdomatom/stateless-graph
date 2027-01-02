@@ -218,6 +218,18 @@ func (s *Store) KHopSubgraph(ctx context.Context, ns uint32, opts KHopOptions) (
 		var nextFrontier []uint64
 		for _, b := range batches {
 			for _, e := range b.edges {
+				// Check node admission BEFORE admitting the edge so truncated responses
+				// never contain dangling edges whose endpoints are absent from res.Nodes.
+				var newEndpoints []uint64
+				for _, cand := range []uint64{e.ToUID, e.FromUID} {
+					if _, seen := visitedDepth[cand]; !seen {
+						newEndpoints = append(newEndpoints, cand)
+					}
+				}
+				if len(res.Nodes)+len(newEndpoints) > maxNodes {
+					res.Truncated = true
+					break
+				}
 				ek := edgeKey{from: e.FromUID, to: e.ToUID, pred: e.Predicate}
 				if _, dup := seenEdges[ek]; !dup {
 					if len(res.Edges) >= maxEdges {
@@ -227,16 +239,10 @@ func (s *Store) KHopSubgraph(ctx context.Context, ns uint32, opts KHopOptions) (
 					seenEdges[ek] = struct{}{}
 					res.Edges = append(res.Edges, e)
 				}
-				for _, cand := range []uint64{e.ToUID, e.FromUID} {
-					if _, seen := visitedDepth[cand]; !seen {
-						if len(res.Nodes) >= maxNodes {
-							res.Truncated = true
-							break
-						}
-						visitedDepth[cand] = depth
-						res.Nodes = append(res.Nodes, KHopNode{UID: cand, Depth: depth})
-						nextFrontier = append(nextFrontier, cand)
-					}
+				for _, cand := range newEndpoints {
+					visitedDepth[cand] = depth
+					res.Nodes = append(res.Nodes, KHopNode{UID: cand, Depth: depth})
+					nextFrontier = append(nextFrontier, cand)
 				}
 			}
 			if res.Truncated {

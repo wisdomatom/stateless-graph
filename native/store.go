@@ -47,18 +47,118 @@ func AllocateUids(n uint64) (uint64, uint64, error) {
 
 // Txn represents a native distributed transaction directly backed by TiKV/Badger.
 type Txn struct {
-	store     *Store
-	kvTxn     x.KVTxn
-	ns        uint32
-	readTs    uint64
+	store       *Store
+	kvTxn       x.KVTxn
+	ns          uint32
+	readTs      uint64
 	isWrite     bool
 	committed   bool
 	discarded   bool
 	vectorDirty bool
 	hnswCache   *hnsw.TxnCache
 
+	// Per-transaction local striped locks (active only on non-TiKV local BadgerDB where
+	// DetectConflicts is disabled). Strict lock hierarchy: nodeStripes BEFORE uniqueStripes.
+	heldNodeStripes   []int
+	heldUniqueStripes []int
+
 	rowCacheMu sync.Mutex
 	rowCache   map[string][]byte // Per-snapshot read-only NodeRow cache (unused for write txns)
+}
+
+var (
+	localNodeStripes   [1024]sync.Mutex
+	localUniqueStripes [1024]sync.Mutex
+)
+
+func (t *Txn) isTiKVBackend() bool {
+	if lu, ok := t.kvTxn.(x.LazyUniqueKVTxn); ok && lu.SupportsLazyUnique() {
+		return true
+	}
+	return false
+}
+
+func (t *Txn) lockLocalNodeKey(key []byte) {
+	if t == nil || !t.isWrite || t.isTiKVBackend() || len(key) == 0 {
+		return
+	}
+	idx := int(farm.Fingerprint32(key) & 1023)
+	for _, held := range t.heldNodeStripes {
+		if held == idx {
+			return
+		}
+	}
+	localNodeStripes[idx].Lock()
+	t.heldNodeStripes = append(t.heldNodeStripes, idx)
+}
+
+func (t *Txn) lockLocalUniqueKeys(keys ...[]byte) {
+	if t == nil || !t.isWrite || t.isTiKVBackend() || len(keys) == 0 {
+		return
+	}
+	need := make([]int, 0, len(keys))
+	for _, k := range keys {
+		if len(k) == 0 {
+			continue
+		}
+		idx := int(farm.Fingerprint32(k) & 1023)
+		already := false
+		for _, held := range t.heldUniqueStripes {
+			if held == idx {
+				already = true
+				break
+			}
+		}
+		if !already {
+			need = append(need, idx)
+		}
+	}
+	if len(need) == 0 {
+		return
+	}
+	// Lock in ascending stripe order to prevent deadlocks across multi-key batches.
+	for i := 1; i < len(need); i++ {
+		for j := i; j > 0 && need[j] < need[j-1]; j-- {
+			need[j], need[j-1] = need[j-1], need[j]
+		}
+	}
+	prev := -1
+	for _, idx := range need {
+		if idx == prev {
+			continue
+		}
+		prev = idx
+		localUniqueStripes[idx].Lock()
+		t.heldUniqueStripes = append(t.heldUniqueStripes, idx)
+	}
+}
+
+func (t *Txn) unlockLocalStripes() {
+	for i := len(t.heldUniqueStripes) - 1; i >= 0; i-- {
+		localUniqueStripes[t.heldUniqueStripes[i]].Unlock()
+	}
+	t.heldUniqueStripes = nil
+	for i := len(t.heldNodeStripes) - 1; i >= 0; i-- {
+		localNodeStripes[t.heldNodeStripes[i]].Unlock()
+	}
+	t.heldNodeStripes = nil
+}
+
+// pickUniqueTokenizer selects the deterministic equality tokenizer for a @uni predicate
+// (exact > hash > first non-trigram tokenizer), supporting string, int, float, bool, and datetime.
+func pickUniqueTokenizer(tokenizers []tok.Tokenizer) tok.Tokenizer {
+	var eqTok tok.Tokenizer
+	for _, tk := range tokenizers {
+		if tk.Name() == "exact" {
+			return tk
+		}
+		if tk.Name() == "hash" && eqTok == nil {
+			eqTok = tk
+		} else if eqTok == nil && tk.Identifier() != tok.IdentTrigram {
+			eqTok = tk
+		}
+	}
+	return eqTok
 }
 
 func (t *Txn) getCachedRow(key string) ([]byte, bool) {
@@ -176,6 +276,7 @@ func (t *Txn) Commit(ctx context.Context) error {
 		return nil
 	}
 	t.committed = true
+	defer t.unlockLocalStripes()
 	if err := t.kvTxn.CommitAt(math.MaxUint64, nil); err != nil {
 		return err
 	}
@@ -191,6 +292,7 @@ func (t *Txn) Discard() {
 		return
 	}
 	t.discarded = true
+	defer t.unlockLocalStripes()
 	t.kvTxn.Discard()
 }
 
@@ -384,19 +486,7 @@ func (t *Txn) BatchCheckAndReserveUnique(ctx context.Context, bctx *BatchWriteCo
 		return -1, err
 	}
 
-	// Pick deterministic equality tokenizer (exact > hash > first non-trigram).
-	var eqTok tok.Tokenizer
-	for _, tk := range meta.tokenizers {
-		if tk.Name() == "exact" {
-			eqTok = tk
-			break
-		}
-		if tk.Name() == "hash" && eqTok == nil {
-			eqTok = tk
-		} else if eqTok == nil && tk.Identifier() != tok.IdentTrigram {
-			eqTok = tk
-		}
-	}
+	eqTok := pickUniqueTokenizer(meta.tokenizers)
 	if eqTok == nil {
 		return -1, errors.Errorf("native: no equality index tokenizer found for unique predicate %s", rawAttr)
 	}
@@ -432,7 +522,9 @@ func (t *Txn) BatchCheckAndReserveUnique(ctx context.Context, bctx *BatchWriteCo
 		return -1, nil
 	}
 
-	// Fallback (BadgerDB / in-memory): 1 single BatchGet RPC for all N unique values.
+	// Fallback (BadgerDB / in-memory): serialize concurrent checks on the same unique keys
+	// using striped local locks held until Commit/Discard, then perform 1 BatchGet + Set.
+	t.lockLocalUniqueKeys(keys...)
 	existing, err := t.kvTxn.BatchGet(keys)
 	if err != nil {
 		return -1, err

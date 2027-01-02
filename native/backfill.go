@@ -170,6 +170,7 @@ func (s *Store) backfillFieldIndexWithCheckpoint(
 				if schemaType == types.GeoID {
 					geoIdxVal = encodeGeoPointIndexVal(rf.ValBytes)
 				}
+				uniqTok := pickUniqueTokenizer(tokenizers)
 				for _, tk := range tokenizers {
 					tokens, terr := tok.BuildTokens(sv.Value, tk)
 					if terr != nil {
@@ -186,7 +187,7 @@ func (s *Store) backfillFieldIndexWithCheckpoint(
 							wTxn.Discard()
 							return totalBackfilled, err
 						}
-						if field.Unique && (tk.Identifier() == tok.IdentExact || tk.Identifier() == tok.IdentHash) {
+						if field.Unique && uniqTok != nil && tk.Identifier() == uniqTok.Identifier() {
 							var uidBuf [8]byte
 							binary.BigEndian.PutUint64(uidBuf[:], entry.uid)
 							if err := wTxn.kvTxn.Set(flat.EncodeUniqueKey(0, ns, attrID, []byte(token)), uidBuf[:]); err != nil {

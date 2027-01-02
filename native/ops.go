@@ -139,12 +139,17 @@ func (t *Txn) UpdateNodeFields(ctx context.Context, bctx *BatchWriteContext, uid
 		if !meta.isList && meta.isIndexed && len(meta.tokenizers) > 0 {
 			if oldType, oldBytes, gerr := t.store.engine.GetData(t.kvTxn, shardID, t.ns, meta.attrID, uid); gerr == nil && len(oldBytes) > 0 {
 				if oldSv, cerr := types.Convert(types.Val{Tid: types.TypeID(oldType), Value: oldBytes}, meta.schemaType); cerr == nil {
+					uniqTok := pickUniqueTokenizer(meta.tokenizers)
 					for _, tk := range meta.tokenizers {
 						if oldTokens, terr := tok.BuildTokens(oldSv.Value, tk); terr == nil {
 							for _, token := range oldTokens {
-								_ = t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid)
-								if uniqueAttrs[f.Attr] && (tk.Identifier() == tok.IdentExact || tk.Identifier() == tok.IdentHash) {
-									_ = t.kvTxn.Delete(flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(token)))
+								if err := t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid); err != nil {
+									return err
+								}
+								if uniqueAttrs[f.Attr] && uniqTok != nil && tk.Identifier() == uniqTok.Identifier() {
+									if err := t.kvTxn.Delete(flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(token))); err != nil {
+										return err
+									}
 								}
 							}
 						}
@@ -184,10 +189,12 @@ func (t *Txn) UpdateNodeFields(ctx context.Context, bctx *BatchWriteContext, uid
 					if err := t.store.engine.AddIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid); err != nil {
 						return err
 					}
-					if uniqueAttrs[f.Attr] && (tk.Identifier() == tok.IdentExact || tk.Identifier() == tok.IdentHash) {
+					if uniqueAttrs[f.Attr] && pickUniqueTokenizer(meta.tokenizers) != nil && tk.Identifier() == pickUniqueTokenizer(meta.tokenizers).Identifier() {
+						uKey := flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(token))
+						t.lockLocalUniqueKeys(uKey)
 						var uidBuf [8]byte
 						binary.BigEndian.PutUint64(uidBuf[:], uid)
-						if err := t.kvTxn.Set(flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(token)), uidBuf[:]); err != nil {
+						if err := t.kvTxn.Set(uKey, uidBuf[:]); err != nil {
 							return err
 						}
 					}
@@ -235,12 +242,17 @@ func (t *Txn) DeleteNode(ctx context.Context, bctx *BatchWriteContext, uid uint6
 			if meta.isIndexed && len(meta.tokenizers) > 0 {
 				if vt, vb, gerr := t.store.engine.GetData(t.kvTxn, shardID, t.ns, meta.attrID, uid); gerr == nil && len(vb) > 0 {
 					if sv, cerr := types.Convert(types.Val{Tid: types.TypeID(vt), Value: vb}, meta.schemaType); cerr == nil {
+						uniqTok := pickUniqueTokenizer(meta.tokenizers)
 						for _, tk := range meta.tokenizers {
 							if tokens, terr := tok.BuildTokens(sv.Value, tk); terr == nil {
 								for _, token := range tokens {
-									_ = t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid)
-									if tk.Identifier() == tok.IdentExact || tk.Identifier() == tok.IdentHash {
-										_ = t.kvTxn.Delete(flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(token)))
+									if err := t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid); err != nil {
+										return err
+									}
+									if uniqTok != nil && tk.Identifier() == uniqTok.Identifier() {
+										if err := t.kvTxn.Delete(flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(token))); err != nil {
+											return err
+										}
 									}
 								}
 							}

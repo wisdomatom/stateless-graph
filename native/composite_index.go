@@ -99,6 +99,7 @@ func writeCompositeIndexes(ctx context.Context, t *Txn, shardID uint16, typeName
 					continue
 				}
 			}
+			t.lockLocalUniqueKeys(uKey)
 			if item, gerr := t.kvTxn.Get(uKey); gerr == nil {
 				if existingBytes, verr := item.ValueCopy(nil); verr == nil && len(existingBytes) == 8 {
 					existingUID := binary.BigEndian.Uint64(existingBytes)
@@ -142,7 +143,8 @@ func updateCompositeIndexes(ctx context.Context, t *Txn, shardID uint16, typeNam
 			}
 			if cidx.Unique {
 				uKey := flat.EncodeUniqueKey(0, t.ns, cAttrID, newTuple)
-				if item, gerr := t.kvTxn.Get(uKey); gerr == nil {
+				t.lockLocalUniqueKeys(uKey)
+			if item, gerr := t.kvTxn.Get(uKey); gerr == nil {
 					if existingBytes, verr := item.ValueCopy(nil); verr == nil && len(existingBytes) == 8 {
 						existingUID := binary.BigEndian.Uint64(existingBytes)
 						if existingUID != uid {

@@ -141,6 +141,9 @@ func (t *Txn) UpdateNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 	typeID := flat.TypeNameToTypeID(typeName)
 	nodeKey := flat.EncodeNodeKey(shardID, t.ns, typeID, uid)
 
+	// Serialize concurrent updates to the same NodeRow on local BadgerDB (prevents Lost Update).
+	t.lockLocalNodeKey(nodeKey)
+
 	// 1 single Get to load all existing packed scalar fields + row SchemaVer barrier!
 	rowMap := make(map[uint32]flat.RowField)
 	if item, err := t.kvTxn.Get(nodeKey); err == nil {
@@ -178,14 +181,19 @@ func (t *Txn) UpdateNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 		if isPackedRowAttr(meta) {
 			rowModified = true
 			oldRF, exists := rowMap[meta.attrID]
+			uniqTok := pickUniqueTokenizer(meta.tokenizers)
 			if exists && meta.isIndexed && len(meta.tokenizers) > 0 {
 				if oldSv, cerr := types.Convert(types.Val{Tid: types.TypeID(oldRF.ValType), Value: oldRF.ValBytes}, meta.schemaType); cerr == nil {
 					for _, tk := range meta.tokenizers {
 						if oldTokens, terr := tok.BuildTokens(oldSv.Value, tk); terr == nil {
 							for _, token := range oldTokens {
-								_ = t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid)
-								if uniqueAttrs[f.Attr] && (tk.Identifier() == tok.IdentExact || tk.Identifier() == tok.IdentHash) {
-									_ = t.kvTxn.Delete(flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(token)))
+								if err := t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid); err != nil {
+									return err
+								}
+								if uniqueAttrs[f.Attr] && uniqTok != nil && tk.Identifier() == uniqTok.Identifier() {
+									if err := t.kvTxn.Delete(flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(token))); err != nil {
+										return err
+									}
 								}
 							}
 						}
@@ -240,10 +248,19 @@ func (t *Txn) UpdateNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 						} else if err := t.store.engine.AddIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid); err != nil {
 							return err
 						}
-						if uniqueAttrs[f.Attr] && (tk.Identifier() == tok.IdentExact || tk.Identifier() == tok.IdentHash) {
+						if uniqueAttrs[f.Attr] && uniqTok != nil && tk.Identifier() == uniqTok.Identifier() {
+							uKey := flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(token))
+							t.lockLocalUniqueKeys(uKey)
+							if item, gerr := t.kvTxn.Get(uKey); gerr == nil {
+								if existingBytes, verr := item.ValueCopy(nil); verr == nil && len(existingBytes) == 8 {
+									if existingUID := binary.BigEndian.Uint64(existingBytes); existingUID != 0 && existingUID != uid {
+										return errors.Errorf("native: duplicate unique key (%s=%v)", f.Attr, f.Value)
+									}
+								}
+							}
 							var uidBuf [8]byte
 							binary.BigEndian.PutUint64(uidBuf[:], uid)
-							if err := t.kvTxn.Set(flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(token)), uidBuf[:]); err != nil {
+							if err := t.kvTxn.Set(uKey, uidBuf[:]); err != nil {
 								return err
 							}
 						}
@@ -303,6 +320,9 @@ func (t *Txn) DeleteNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 	typeID := flat.TypeNameToTypeID(typeName)
 	nodeKey := flat.EncodeNodeKey(shardID, t.ns, typeID, uid)
 
+	// Serialize concurrent delete/update on the same NodeRow in local BadgerDB.
+	t.lockLocalNodeKey(nodeKey)
+
 	// 1 single Get to fetch all packed fields + row SchemaVer barrier!
 	var rowMap map[uint32]flat.RowField
 	var syncedNewer bool
@@ -356,21 +376,28 @@ func (t *Txn) DeleteNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 		}
 		if isPackedRowAttr(meta) {
 			if meta.isIndexed && len(meta.tokenizers) > 0 {
+				uniqTok := pickUniqueTokenizer(meta.tokenizers)
 				if rf, exists := rowMap[meta.attrID]; exists {
 					if sv, cerr := types.Convert(types.Val{Tid: types.TypeID(rf.ValType), Value: rf.ValBytes}, meta.schemaType); cerr == nil {
 						for _, tk := range meta.tokenizers {
 							if tokens, terr := tok.BuildTokens(sv.Value, tk); terr == nil {
 								for _, token := range tokens {
-									_ = t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid)
-									if tk.Identifier() == tok.IdentExact || tk.Identifier() == tok.IdentHash {
-										_ = t.kvTxn.Delete(flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(token)))
+									if err := t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid); err != nil {
+										return err
+									}
+									if uniqTok != nil && tk.Identifier() == uniqTok.Identifier() {
+										if err := t.kvTxn.Delete(flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(token))); err != nil {
+											return err
+										}
 									}
 								}
 							}
 						}
 					}
 				} else if hasOrderedTokenizer(meta.tokenizers) {
-					_ = t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, flat.NullIndexAttrID(attr), nullIndexToken, uid)
+					if err := t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, flat.NullIndexAttrID(attr), nullIndexToken, uid); err != nil {
+						return err
+					}
 				}
 			}
 		} else if meta.isList {

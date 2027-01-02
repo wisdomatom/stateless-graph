@@ -205,6 +205,8 @@ func (t *Txn) CheckAndReserveCompositeUnique(uniqueKeyName string, compositeToke
 		}
 	}
 
+	// Serialize concurrent BadgerDB checks on the same composite unique key.
+	t.lockLocalUniqueKeys(key)
 	resMap, err := t.kvTxn.BatchGet([][]byte{key})
 	if err != nil {
 		return 0, err
@@ -236,18 +238,7 @@ func (t *Txn) LookupUniqueUID(ctx context.Context, bctx *BatchWriteContext, rawA
 	if err != nil {
 		return 0, false, err
 	}
-	var eqTok tok.Tokenizer
-	for _, tk := range meta.tokenizers {
-		if tk.Name() == "exact" {
-			eqTok = tk
-			break
-		}
-		if tk.Name() == "hash" && eqTok == nil {
-			eqTok = tk
-		} else if eqTok == nil && tk.Identifier() != tok.IdentTrigram {
-			eqTok = tk
-		}
-	}
+	eqTok := pickUniqueTokenizer(meta.tokenizers)
 	if eqTok == nil {
 		return 0, false, nil
 	}
@@ -260,6 +251,8 @@ func (t *Txn) LookupUniqueUID(ctx context.Context, bctx *BatchWriteContext, rawA
 		return 0, false, err
 	}
 	key := flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(toks[0]))
+	// Serialize concurrent BadgerDB checks on the same composite unique key.
+	t.lockLocalUniqueKeys(key)
 	resMap, err := t.kvTxn.BatchGet([][]byte{key})
 	if err != nil {
 		return 0, false, err
