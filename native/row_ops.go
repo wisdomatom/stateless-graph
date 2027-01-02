@@ -117,7 +117,7 @@ func (t *Txn) SetNodeRow(ctx context.Context, bctx *BatchWriteContext, typeName 
 			}
 		}
 		if len(catSchema.CompositeIndexes) > 0 {
-			if err := writeCompositeIndexes(ctx, t, shardID, typeName, typeID, uid, rm); err != nil {
+			if err := writeCompositeIndexes(ctx, t, shardID, typeName, typeID, uid, rm, true); err != nil {
 				return err
 			}
 		}

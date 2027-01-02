@@ -12,6 +12,7 @@ import (
 	"github.com/wisdomatom/stateless-graph/tok/hnsw"
 	"github.com/wisdomatom/stateless-graph/types"
 	"github.com/wisdomatom/stateless-graph/worker"
+	"github.com/wisdomatom/stateless-graph/x"
 )
 
 // DeleteEdge deletes a directed edge (and its reverse edge if configured in schema).
@@ -190,6 +191,20 @@ func (t *Txn) insertVectorHNSW(ctx context.Context, fullAttr string, uid uint64,
 func (t *Txn) CheckAndReserveCompositeUnique(uniqueKeyName string, compositeToken string, uid uint64, allowSelfUID uint64) (uint64, error) {
 	attrID := flat.PredicateToAttrID("__uniq." + uniqueKeyName)
 	key := flat.EncodeUniqueKey(0, t.ns, attrID, []byte(compositeToken))
+
+	// Fast path on TiKV for pure new-node creation (uid != 0 && allowSelfUID == uid):
+	// use atomic Prewrite/1PC Op_Insert (SetPresumeKeyNotExists) to eliminate the BatchGet RTT.
+	if uid != 0 && allowSelfUID == uid {
+		if lu, ok := t.kvTxn.(x.LazyUniqueKVTxn); ok && lu.SupportsLazyUnique() {
+			var uidBuf [8]byte
+			binary.BigEndian.PutUint64(uidBuf[:], uid)
+			if err := lu.SetPresumeNotExists(key, uidBuf[:]); err != nil {
+				return 0, err
+			}
+			return 0, nil
+		}
+	}
+
 	resMap, err := t.kvTxn.BatchGet([][]byte{key})
 	if err != nil {
 		return 0, err

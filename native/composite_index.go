@@ -67,7 +67,7 @@ func buildCompositeTupleFromRow(ctx context.Context, ns uint32, cidx CatalogComp
 	return tupleBytes, true, nil
 }
 
-func writeCompositeIndexes(ctx context.Context, t *Txn, shardID uint16, typeName string, typeID uint32, uid uint64, rowMap map[uint32]flat.RowField) error {
+func writeCompositeIndexes(ctx context.Context, t *Txn, shardID uint16, typeName string, typeID uint32, uid uint64, rowMap map[uint32]flat.RowField, lazyUnique bool) error {
 	catSchema, ok := DefaultCatalog().GetSchema(t.ns, typeID)
 	if !ok || len(catSchema.CompositeIndexes) == 0 {
 		return nil
@@ -89,6 +89,16 @@ func writeCompositeIndexes(ctx context.Context, t *Txn, shardID uint16, typeName
 		}
 		if cidx.Unique {
 			uKey := flat.EncodeUniqueKey(0, t.ns, cAttrID, tupleBytes)
+			var uidBuf [8]byte
+			binary.BigEndian.PutUint64(uidBuf[:], uid)
+			if lazyUnique {
+				if lu, ok := t.kvTxn.(x.LazyUniqueKVTxn); ok && lu.SupportsLazyUnique() {
+					if err := lu.SetPresumeNotExists(uKey, uidBuf[:]); err != nil {
+						return err
+					}
+					continue
+				}
+			}
 			if item, gerr := t.kvTxn.Get(uKey); gerr == nil {
 				if existingBytes, verr := item.ValueCopy(nil); verr == nil && len(existingBytes) == 8 {
 					existingUID := binary.BigEndian.Uint64(existingBytes)
@@ -97,8 +107,6 @@ func writeCompositeIndexes(ctx context.Context, t *Txn, shardID uint16, typeName
 					}
 				}
 			}
-			var uidBuf [8]byte
-			binary.BigEndian.PutUint64(uidBuf[:], uid)
 			if err := t.kvTxn.Set(uKey, uidBuf[:]); err != nil {
 				return err
 			}

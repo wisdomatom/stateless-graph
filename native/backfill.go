@@ -481,7 +481,7 @@ func (s *Store) BackfillCompositeIndexes(
 			}
 			shardID := flat.CalculateShardID(entry.uid, 0)
 			if indexName == "" {
-				if err := writeCompositeIndexes(ctx, wTxn, shardID, typeName, typeID, entry.uid, rowMap); err != nil {
+				if err := writeCompositeIndexes(ctx, wTxn, shardID, typeName, typeID, entry.uid, rowMap, false); err != nil {
 					wTxn.Discard()
 					return totalRows, err
 				}
