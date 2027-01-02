@@ -19,6 +19,19 @@ const defaultBackfillBatchSize = 256
 // for all historical rows of `typeName` for a newly indexed `field`.
 // It streams rows in bounded batches so TiKV transactions stay small and fast.
 func (s *Store) BackfillFieldIndex(ctx context.Context, ns uint32, typeName string, field CatalogField, batchSize int) (int64, error) {
+	return s.backfillFieldIndexWithCheckpoint(ctx, ns, typeName, field, batchSize, 0, false, nil)
+}
+
+func (s *Store) backfillFieldIndexWithCheckpoint(
+	ctx context.Context,
+	ns uint32,
+	typeName string,
+	field CatalogField,
+	batchSize int,
+	startAfterUID uint64,
+	skipHNSWPurge bool,
+	onCheckpoint func(lastUID uint64, batchProcessed int64) error,
+) (int64, error) {
 	if s == nil {
 		return 0, errors.New("native: store is nil")
 	}
@@ -58,12 +71,14 @@ func (s *Store) BackfillFieldIndex(ctx context.Context, ns uint32, typeName stri
 	// (__vector, __vector_entry, __vector_dead) first so tombstone bridge edges
 	// from deleted nodes are completely reclaimed before rebuilding from live rows.
 	if hasHNSW && schemaType == types.VFloatID {
-		for _, suffix := range []string{"__vector", "__vector_entry", "__vector_dead"} {
-			if err := s.purgeAttrDataKeys(ctx, ns, field.Predicate+suffix, 500); err != nil {
-				return 0, err
+		if !skipHNSWPurge {
+			for _, suffix := range []string{"__vector", "__vector_entry", "__vector_dead"} {
+				if err := s.purgeAttrDataKeys(ctx, ns, field.Predicate+suffix, 500); err != nil {
+					return 0, err
+				}
 			}
+			DefaultVectorCache().InvalidateAll()
 		}
-		DefaultVectorCache().InvalidateAll()
 		if batchSize > 50 {
 			batchSize = 50
 		}
@@ -75,7 +90,7 @@ func (s *Store) BackfillFieldIndex(ctx context.Context, ns uint32, typeName stri
 	}
 
 	var totalBackfilled int64
-	var lastUID uint64
+	lastUID := startAfterUID
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -233,6 +248,12 @@ func (s *Store) BackfillFieldIndex(ctx context.Context, ns uint32, typeName stri
 			wTxn.Discard()
 		}
 
+		if onCheckpoint != nil {
+			if err := onCheckpoint(lastUID, batchIndexed); err != nil {
+				return totalBackfilled, err
+			}
+		}
+
 		if len(batch) < batchSize {
 			break
 		}
@@ -271,28 +292,32 @@ func (s *Store) AddIndexOnlineDDL(ctx context.Context, ns uint32, updatedSchema 
 		return 0, errors.Wrap(err, "online ddl: publish write_only stage")
 	}
 
-	// Stage 2: idempotent historical backfill
+	// Stage 2: crash-resumable persistent DDLJob backfill (auto-promotes to public on completion).
+	// If this process is killed mid-flight, StartBackgroundDDLWorker on restart (or another instance)
+	// reclaims the expired lease, resumes from LastUID, and promotes the field to public.
 	var totalRows int64
 	for _, f := range fieldsToBackfill {
-		n, err := s.BackfillFieldIndex(ctx, ns, updatedSchema.TypeName, f, defaultBackfillBatchSize)
+		job := &DDLJob{
+			NS:           ns,
+			TypeName:     updatedSchema.TypeName,
+			Kind:         DDLJobFieldIndex,
+			Field:        f,
+			BatchSize:    defaultBackfillBatchSize,
+			State:        DDLJobPending,
+			PromoteField: true,
+		}
+		if err := s.CreateDDLJob(ctx, job); err != nil {
+			return totalRows, errors.Wrapf(err, "online ddl: create ddl job for %s", f.Predicate)
+		}
+		doneJob, err := s.RunDDLJob(ctx, job.ID, "online-ddl")
+		if doneJob != nil {
+			totalRows += doneJob.Processed
+		}
 		if err != nil {
 			return totalRows, errors.Wrapf(err, "online ddl: backfill %s", f.Predicate)
 		}
-		totalRows += n
 	}
 
-	// Stage 3: promote to public
-	stage3 := updatedSchema
-	stage3.Fields = make([]CatalogField, len(updatedSchema.Fields))
-	copy(stage3.Fields, updatedSchema.Fields)
-	for i := range stage3.Fields {
-		if _, isNew := targetSet[stage3.Fields[i].Predicate]; isNew {
-			stage3.Fields[i].State = FieldStatePublic
-		}
-	}
-	if _, err := s.PublishSchemas(ctx, ns, []CatalogSchema{stage3}); err != nil {
-		return totalRows, errors.Wrap(err, "online ddl: publish public stage")
-	}
 	return totalRows, nil
 }
 
@@ -305,6 +330,19 @@ func (s *Store) BackfillFacetIndex(
 	edgeAttr string,
 	facetNames []string,
 	batchSize int,
+) (int64, error) {
+	return s.backfillFacetIndexWithCheckpoint(ctx, ns, typeName, edgeAttr, facetNames, batchSize, 0, nil)
+}
+
+func (s *Store) backfillFacetIndexWithCheckpoint(
+	ctx context.Context,
+	ns uint32,
+	typeName string,
+	edgeAttr string,
+	facetNames []string,
+	batchSize int,
+	startAfterUID uint64,
+	onCheckpoint func(lastUID uint64, batchProcessed int64) error,
 ) (int64, error) {
 	if s == nil {
 		return 0, errors.New("native: store is nil")
@@ -320,7 +358,7 @@ func (s *Store) BackfillFacetIndex(
 	prefix := flat.NodeTypePrefix(0, ns, typeID)
 
 	var totalEdges int64
-	var lastUID uint64
+	lastUID := startAfterUID
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -397,6 +435,12 @@ func (s *Store) BackfillFacetIndex(
 			wTxn.Discard()
 		}
 
+		if onCheckpoint != nil {
+			if err := onCheckpoint(lastUID, batchEdges); err != nil {
+				return totalEdges, err
+			}
+		}
+
 		if len(uids) < batchSize {
 			break
 		}
@@ -412,6 +456,18 @@ func (s *Store) BackfillCompositeIndexes(
 	typeName string,
 	indexName string,
 	batchSize int,
+) (int64, error) {
+	return s.backfillCompositeIndexesWithCheckpoint(ctx, ns, typeName, indexName, batchSize, 0, nil)
+}
+
+func (s *Store) backfillCompositeIndexesWithCheckpoint(
+	ctx context.Context,
+	ns uint32,
+	typeName string,
+	indexName string,
+	batchSize int,
+	startAfterUID uint64,
+	onCheckpoint func(lastUID uint64, batchProcessed int64) error,
 ) (int64, error) {
 	if s == nil {
 		return 0, errors.New("native: store is nil")
@@ -432,7 +488,7 @@ func (s *Store) BackfillCompositeIndexes(
 	}
 
 	var totalRows int64
-	var lastUID uint64
+	lastUID := startAfterUID
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -527,6 +583,12 @@ func (s *Store) BackfillCompositeIndexes(
 			GlobalMetrics.BackfillRowsTotal.Add(batchRows)
 		} else {
 			wTxn.Discard()
+		}
+
+		if onCheckpoint != nil {
+			if err := onCheckpoint(lastUID, batchRows); err != nil {
+				return totalRows, err
+			}
 		}
 
 		if len(batch) < batchSize {
