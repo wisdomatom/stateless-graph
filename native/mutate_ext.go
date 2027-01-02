@@ -55,7 +55,9 @@ func (t *Txn) DeleteAllOutEdges(ctx context.Context, bctx *BatchWriteContext, fr
 			return nil, err
 		}
 		if meta.isReversed {
-			_ = t.store.engine.DeleteReverseEdge(t.kvTxn, flat.CalculateShardID(toUID, 0), t.ns, meta.attrID, toUID, fromUID)
+			if err := t.store.engine.DeleteReverseEdge(t.kvTxn, flat.CalculateShardID(toUID, 0), t.ns, meta.attrID, toUID, fromUID); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return toUIDs, nil
@@ -68,20 +70,30 @@ func (t *Txn) UpdateListField(ctx context.Context, bctx *BatchWriteContext, uid 
 		return err
 	}
 	shardID := flat.CalculateShardID(uid, 0)
+	// Track the logical (ns, attrID, uid) list field key for OCC conflict detection
+	// so concurrent list mutations on the same node+attribute cannot clobber each other.
+	t.trackLocalNodeKey(flat.EncodeDataKey(shardID, t.ns, meta.attrID, uid))
 
-	deleteItemIndexes := func(valType byte, valBytes []byte) {
+	deleteItemIndexes := func(valType byte, valBytes []byte) error {
 		if !meta.isIndexed || len(meta.tokenizers) == 0 {
-			return
+			return nil
 		}
-		if sv, cerr := types.Convert(types.Val{Tid: types.TypeID(valType), Value: valBytes}, meta.schemaType); cerr == nil {
-			for _, tk := range meta.tokenizers {
-				if tokens, terr := tok.BuildTokens(sv.Value, tk); terr == nil {
-					for _, token := range tokens {
-						_ = t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid)
-					}
+		sv, cerr := types.Convert(types.Val{Tid: types.TypeID(valType), Value: valBytes}, meta.schemaType)
+		if cerr != nil {
+			return cerr
+		}
+		for _, tk := range meta.tokenizers {
+			tokens, terr := tok.BuildTokens(sv.Value, tk)
+			if terr != nil {
+				return terr
+			}
+			for _, token := range tokens {
+				if err := t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, meta.attrID, []byte(token), uid); err != nil {
+					return err
 				}
 			}
 		}
+		return nil
 	}
 
 	addItem := func(v any) error {
@@ -119,9 +131,13 @@ func (t *Txn) UpdateListField(ctx context.Context, bctx *BatchWriteContext, uid 
 
 	if hasSet {
 		// Remove all existing items + their indexes first.
-		if valTypes, valBytesList, serr := t.store.engine.ScanData(t.kvTxn, shardID, t.ns, meta.attrID, uid); serr == nil {
-			for i, vb := range valBytesList {
-				deleteItemIndexes(valTypes[i], vb)
+		valTypes, valBytesList, serr := t.store.engine.ScanData(t.kvTxn, shardID, t.ns, meta.attrID, uid)
+		if serr != nil {
+			return serr
+		}
+		for i, vb := range valBytesList {
+			if err := deleteItemIndexes(valTypes[i], vb); err != nil {
+				return err
 			}
 		}
 		if err := t.store.engine.DeleteAllData(t.kvTxn, shardID, t.ns, meta.attrID, uid); err != nil {
@@ -140,16 +156,20 @@ func (t *Txn) UpdateListField(ctx context.Context, bctx *BatchWriteContext, uid 
 		}
 		typedVal, err := toTypedVal(v, meta.schemaType)
 		if err != nil {
-			continue
+			return err
 		}
 		binVal := types.Val{Tid: types.BinaryID}
 		if err := types.Marshal(typedVal, &binVal); err != nil {
-			continue
+			return err
 		}
 		valBytes := binVal.Value.([]byte)
-		deleteItemIndexes(byte(meta.schemaType), valBytes)
+		if err := deleteItemIndexes(byte(meta.schemaType), valBytes); err != nil {
+			return err
+		}
 		itemHash := farm.Fingerprint64(valBytes)
-		_ = t.store.engine.DeleteListData(t.kvTxn, shardID, t.ns, meta.attrID, uid, itemHash)
+		if err := t.store.engine.DeleteListData(t.kvTxn, shardID, t.ns, meta.attrID, uid, itemHash); err != nil {
+			return err
+		}
 	}
 
 	for _, v := range appendVals {

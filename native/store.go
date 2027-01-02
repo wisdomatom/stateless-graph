@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dgraph-io/badger/v4"
 	"github.com/dgryski/go-farm"
 	"github.com/pkg/errors"
 	"github.com/twpayne/go-geom"
@@ -59,12 +60,12 @@ type Txn struct {
 
 	// Per-transaction Optimistic Concurrency Control (OCC) state, active only on local
 	// BadgerDB where DetectConflicts is disabled. Eliminates deadlocks from incremental
-	// lock acquisition and detects both concurrent duplicate unique keys and lost updates.
-	occ           *localOCCTracker
-	occReadVer    uint64
-	occActive     bool
-	occNodeKeys   []uint64
-	occUniqueKeys []uint64
+	// lock acquisition and automatically tracks all KV mutations via localOCCKVTxn.
+	occ          *localOCCTracker
+	occReadVer   uint64
+	occActive    bool
+	occWriteKeys map[uint64]struct{}
+	occUniqKeys  map[uint64]struct{}
 
 	rowCacheMu sync.Mutex
 	rowCache   map[string][]byte // Per-snapshot read-only NodeRow cache (unused for write txns)
@@ -153,35 +154,63 @@ func (t *Txn) trackLocalNodeKey(key []byte) {
 	if t == nil || !t.occActive || len(key) == 0 {
 		return
 	}
-	fp := farm.Fingerprint64(key)
-	for _, existing := range t.occNodeKeys {
-		if existing == fp {
-			return
-		}
+	if t.occWriteKeys == nil {
+		t.occWriteKeys = make(map[uint64]struct{}, 8)
 	}
-	t.occNodeKeys = append(t.occNodeKeys, fp)
+	t.occWriteKeys[farm.Fingerprint64(key)] = struct{}{}
 }
 
 func (t *Txn) trackLocalUniqueKeys(keys ...[]byte) {
 	if t == nil || !t.occActive || len(keys) == 0 {
 		return
 	}
+	if t.occUniqKeys == nil {
+		t.occUniqKeys = make(map[uint64]struct{}, len(keys))
+	}
 	for _, k := range keys {
 		if len(k) == 0 {
 			continue
 		}
-		fp := farm.Fingerprint64(k)
-		dup := false
-		for _, existing := range t.occUniqueKeys {
-			if existing == fp {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			t.occUniqueKeys = append(t.occUniqueKeys, fp)
-		}
+		t.occUniqKeys[farm.Fingerprint64(k)] = struct{}{}
 	}
+}
+
+// localOCCKVTxn wraps a local BadgerDB write KVTxn to automatically record every
+// mutated key (NodeRow, Edge, ReverseEdge, EdgeFacet, ListData, Index, UniqueKey)
+// into the transaction's OCC write set with zero blind spots.
+type localOCCKVTxn struct {
+	x.KVTxn
+	txn *Txn
+}
+
+func (w *localOCCKVTxn) trackKey(key []byte) {
+	if len(key) >= flat.HeaderLen && key[6] == flat.KeyTypeUnique {
+		w.txn.trackLocalUniqueKeys(key)
+	} else {
+		w.txn.trackLocalNodeKey(key)
+	}
+}
+
+func (w *localOCCKVTxn) Set(key, val []byte) error {
+	w.trackKey(key)
+	return w.KVTxn.Set(key, val)
+}
+
+func (w *localOCCKVTxn) SetWithMeta(key, val []byte, meta byte) error {
+	w.trackKey(key)
+	return w.KVTxn.SetWithMeta(key, val, meta)
+}
+
+func (w *localOCCKVTxn) SetEntry(e *badger.Entry) error {
+	if e != nil {
+		w.trackKey(e.Key)
+	}
+	return w.KVTxn.SetEntry(e)
+}
+
+func (w *localOCCKVTxn) Delete(key []byte) error {
+	w.trackKey(key)
+	return w.KVTxn.Delete(key)
 }
 
 // pickUniqueTokenizer selects the deterministic equality tokenizer for a @uni predicate
@@ -290,6 +319,7 @@ func (s *Store) Begin(ns uint32, update bool) *Txn {
 			txn.occ = occ
 			txn.occReadVer = occ.beginWrite()
 			txn.occActive = true
+			txn.kvTxn = &localOCCKVTxn{KVTxn: kvTxn, txn: txn}
 		}
 	}
 	return txn
@@ -339,7 +369,7 @@ func (t *Txn) Commit(ctx context.Context) error {
 		t.occActive = false
 		o := t.occ
 		o.mu.Lock()
-		for _, fp := range t.occUniqueKeys {
+		for fp := range t.occUniqKeys {
 			if v, ok := o.keyVer[fp]; ok && v > t.occReadVer {
 				o.releaseReadVerLocked(t.occReadVer)
 				o.mu.Unlock()
@@ -347,7 +377,7 @@ func (t *Txn) Commit(ctx context.Context) error {
 				return errors.Wrap(x.ErrKeyAlreadyExists, "native: concurrent unique key conflict")
 			}
 		}
-		for _, fp := range t.occNodeKeys {
+		for fp := range t.occWriteKeys {
 			if v, ok := o.keyVer[fp]; ok && v > t.occReadVer {
 				o.releaseReadVerLocked(t.occReadVer)
 				o.mu.Unlock()
@@ -360,13 +390,13 @@ func (t *Txn) Commit(ctx context.Context) error {
 			o.mu.Unlock()
 			return err
 		}
-		if len(t.occUniqueKeys) > 0 || len(t.occNodeKeys) > 0 {
+		if len(t.occUniqKeys) > 0 || len(t.occWriteKeys) > 0 {
 			o.ver++
 			curVer := o.ver
-			for _, fp := range t.occUniqueKeys {
+			for fp := range t.occUniqKeys {
 				o.keyVer[fp] = curVer
 			}
-			for _, fp := range t.occNodeKeys {
+			for fp := range t.occWriteKeys {
 				o.keyVer[fp] = curVer
 			}
 			o.pruneLocked()

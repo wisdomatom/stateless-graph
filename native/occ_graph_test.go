@@ -24,8 +24,9 @@ func newTempBadgerStore(t *testing.T) *Store {
 	opts := badger.DefaultOptions(dir).WithLogger(nil)
 	db, err := badger.OpenManaged(opts)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
 	kv := x.NewBadgerKV(db)
+	schema.Init(kv)
+	t.Cleanup(func() { _ = db.Close() })
 	return &Store{
 		db:     kv,
 		engine: flat.NewEngine(),
@@ -204,4 +205,94 @@ func TestWeightedShortestPathWithMaxDepthConstraint(t *testing.T) {
 	// Sanity check unused import silence if types not needed.
 	_ = types.IntID
 	_ = math.NaN
+}
+
+// TestLocalOCCEdgeFacetsConcurrentUpdateNoLostUpdateOrDirtyIndex reproduces concurrent
+// read-modify-write facet updates on the same indexed edge and verifies OCC rejects the
+// stale writer, preventing both lost facet updates and orphaned/dirty facet index entries.
+func TestLocalOCCEdgeFacetsConcurrentUpdateNoLostUpdateOrDirtyIndex(t *testing.T) {
+	store := newTempBadgerStore(t)
+	ctx := context.Background()
+	ns := uint32(0)
+
+	edgeAttr := "Road.connect"
+	fullAttr := x.NamespaceAttr(uint64(ns), edgeAttr)
+	schema.State().Set(fullAttr, &pb.SchemaUpdate{
+		Predicate: fullAttr,
+		ValueType: pb.Posting_UID,
+		Directive: pb.SchemaUpdate_REVERSE,
+	})
+	indexedFacets := []string{"distKm"}
+
+	// Seed edge 1 -> 2 with {distKm: 1, other: 1}.
+	seedTxn := store.Begin(ns, true)
+	require.NoError(t, seedTxn.SetEdgeWithFacets(ctx, NewBatchWriteContext(ns), 1, 2, edgeAttr, map[string]any{
+		"distKm": int64(1),
+		"other":  int64(1),
+	}, indexedFacets))
+	require.NoError(t, seedTxn.Commit(ctx))
+
+	// Two overlapping transactions read-modify-write different facets on the same edge.
+	txnA := store.Begin(ns, true)
+	txnB := store.Begin(ns, true)
+	defer txnA.Discard()
+	defer txnB.Discard()
+
+	_, foundA, err := txnA.UpdateEdgeFacets(ctx, NewBatchWriteContext(ns), 1, 2, edgeAttr, map[string]any{"distKm": int64(2)}, indexedFacets)
+	require.NoError(t, err)
+	require.True(t, foundA)
+
+	_, foundB, err := txnB.UpdateEdgeFacets(ctx, NewBatchWriteContext(ns), 1, 2, edgeAttr, map[string]any{"other": int64(2)}, indexedFacets)
+	require.NoError(t, err)
+	require.True(t, foundB)
+
+	// A commits first and succeeds; B MUST fail with ErrTxnConflict.
+	require.NoError(t, txnA.Commit(ctx))
+	errB := txnB.Commit(ctx)
+	require.ErrorIs(t, errB, ErrTxnConflict)
+
+	// Verify final edge facets == {distKm: 2, other: 1} and facet index is 100% consistent.
+	checkTxn := store.Begin(ns, false)
+	defer checkTxn.Discard()
+	gotFacets, ok, err := checkTxn.readExistingEdgeFacets(flat.CalculateShardID(1, 0), flat.PredicateToAttrID(edgeAttr), 1, 2)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.EqualValues(t, 2, gotFacets["distKm"])
+	require.EqualValues(t, 1, gotFacets["other"])
+
+	hits1, err := store.LookupFacetIndex(ctx, ns, edgeAttr, "distKm", "eq", int64(1), nil)
+	require.NoError(t, err)
+	require.Empty(t, hits1, "stale distKm=1 facet index entry must not exist")
+
+	hits2, err := store.LookupFacetIndex(ctx, ns, edgeAttr, "distKm", "eq", int64(2), nil)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{1}, hits2)
+}
+
+// TestLocalOCCListFieldConcurrentMutationConflict verifies overlapping UpdateListField
+// calls on the same (uid, attr) are caught by commit-time OCC.
+func TestLocalOCCListFieldConcurrentMutationConflict(t *testing.T) {
+	store := newTempBadgerStore(t)
+	ctx := context.Background()
+	ns := uint32(0)
+
+	attr := "TagDoc.tags"
+	fullAttr := x.NamespaceAttr(uint64(ns), attr)
+	schema.State().Set(fullAttr, &pb.SchemaUpdate{
+		Predicate: fullAttr,
+		ValueType: pb.Posting_STRING,
+		List:      true,
+		Tokenizer: []string{"exact"},
+	})
+
+	txnA := store.Begin(ns, true)
+	txnB := store.Begin(ns, true)
+	defer txnA.Discard()
+	defer txnB.Discard()
+
+	require.NoError(t, txnA.UpdateListField(ctx, NewBatchWriteContext(ns), 42, attr, true, []any{"go", "graph"}, nil, nil))
+	require.NoError(t, txnB.UpdateListField(ctx, NewBatchWriteContext(ns), 42, attr, false, nil, []any{"badger"}, nil))
+
+	require.NoError(t, txnA.Commit(ctx))
+	require.ErrorIs(t, txnB.Commit(ctx), ErrTxnConflict)
 }
