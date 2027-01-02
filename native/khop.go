@@ -85,6 +85,10 @@ func (s *Store) KHopSubgraph(ctx context.Context, ns uint32, opts KHopOptions) (
 			continue
 		}
 		if _, seen := visitedDepth[u]; !seen {
+			if len(res.Nodes) >= maxNodes {
+				res.Truncated = true
+				break
+			}
 			visitedDepth[u] = 0
 			frontier = append(frontier, u)
 			res.Nodes = append(res.Nodes, KHopNode{UID: u, Depth: 0})

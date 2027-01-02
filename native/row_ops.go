@@ -141,13 +141,21 @@ func (t *Txn) UpdateNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 	typeID := flat.TypeNameToTypeID(typeName)
 	nodeKey := flat.EncodeNodeKey(shardID, t.ns, typeID, uid)
 
-	// Serialize concurrent updates to the same NodeRow on local BadgerDB (prevents Lost Update).
-	t.lockLocalNodeKey(nodeKey)
+	// Track nodeKey for commit-time OCC conflict detection on local BadgerDB.
+	t.trackLocalNodeKey(nodeKey)
 
 	// 1 single Get to load all existing packed scalar fields + row SchemaVer barrier!
 	rowMap := make(map[uint32]flat.RowField)
-	if item, err := t.kvTxn.Get(nodeKey); err == nil {
-		if raw, verr := item.ValueCopy(nil); verr == nil && len(raw) > 0 {
+	item, gerr := t.kvTxn.Get(nodeKey)
+	if gerr != nil && !errors.Is(gerr, x.ErrKeyNotFound) {
+		return gerr
+	}
+	if gerr == nil {
+		raw, verr := item.ValueCopy(nil)
+		if verr != nil {
+			return verr
+		}
+		if len(raw) > 0 {
 			rowVer, decoded := flat.DecodeNodeRowWithVersion(raw)
 			if rowVer > DefaultCatalog().LocalVersion(t.ns) {
 				GlobalMetrics.RowBarrierSyncs.Add(1)
@@ -191,7 +199,9 @@ func (t *Txn) UpdateNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 									return err
 								}
 								if uniqueAttrs[f.Attr] && uniqTok != nil && tk.Identifier() == uniqTok.Identifier() {
-									if err := t.kvTxn.Delete(flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(token))); err != nil {
+									oldUKey := flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(token))
+									t.trackLocalUniqueKeys(oldUKey)
+									if err := t.kvTxn.Delete(oldUKey); err != nil {
 										return err
 									}
 								}
@@ -250,9 +260,17 @@ func (t *Txn) UpdateNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 						}
 						if uniqueAttrs[f.Attr] && uniqTok != nil && tk.Identifier() == uniqTok.Identifier() {
 							uKey := flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(token))
-							t.lockLocalUniqueKeys(uKey)
-							if item, gerr := t.kvTxn.Get(uKey); gerr == nil {
-								if existingBytes, verr := item.ValueCopy(nil); verr == nil && len(existingBytes) == 8 {
+							t.trackLocalUniqueKeys(uKey)
+							item, gerr := t.kvTxn.Get(uKey)
+							if gerr != nil && !errors.Is(gerr, x.ErrKeyNotFound) {
+								return gerr
+							}
+							if gerr == nil {
+								existingBytes, verr := item.ValueCopy(nil)
+								if verr != nil {
+									return verr
+								}
+								if len(existingBytes) == 8 {
 									if existingUID := binary.BigEndian.Uint64(existingBytes); existingUID != 0 && existingUID != uid {
 										return errors.Errorf("native: duplicate unique key (%s=%v)", f.Attr, f.Value)
 									}
@@ -320,14 +338,22 @@ func (t *Txn) DeleteNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 	typeID := flat.TypeNameToTypeID(typeName)
 	nodeKey := flat.EncodeNodeKey(shardID, t.ns, typeID, uid)
 
-	// Serialize concurrent delete/update on the same NodeRow in local BadgerDB.
-	t.lockLocalNodeKey(nodeKey)
+	// Track nodeKey for commit-time OCC conflict detection on local BadgerDB.
+	t.trackLocalNodeKey(nodeKey)
 
 	// 1 single Get to fetch all packed fields + row SchemaVer barrier!
 	var rowMap map[uint32]flat.RowField
 	var syncedNewer bool
-	if item, err := t.kvTxn.Get(nodeKey); err == nil {
-		if raw, verr := item.ValueCopy(nil); verr == nil && len(raw) > 0 {
+	delItem, delErr := t.kvTxn.Get(nodeKey)
+	if delErr != nil && !errors.Is(delErr, x.ErrKeyNotFound) {
+		return delErr
+	}
+	if delErr == nil {
+		raw, verr := delItem.ValueCopy(nil)
+		if verr != nil {
+			return verr
+		}
+		if len(raw) > 0 {
 			var rowVer uint64
 			rowVer, rowMap = flat.DecodeNodeRowWithVersion(raw)
 			if rowVer > DefaultCatalog().LocalVersion(t.ns) {
@@ -386,7 +412,9 @@ func (t *Txn) DeleteNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 										return err
 									}
 									if uniqTok != nil && tk.Identifier() == uniqTok.Identifier() {
-										if err := t.kvTxn.Delete(flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(token))); err != nil {
+										oldUKey := flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(token))
+										t.trackLocalUniqueKeys(oldUKey)
+										if err := t.kvTxn.Delete(oldUKey); err != nil {
 											return err
 										}
 									}
@@ -429,12 +457,16 @@ func (t *Txn) DeleteNodeRow(ctx context.Context, bctx *BatchWriteContext, typeNa
 	}
 
 	// Delete composite indexes (using freshly synced Active Catalog if Row SchemaVer barrier fired).
-	deleteCompositeIndexes(ctx, t, shardID, typeName, typeID, uid, rowMap)
+	if err := deleteCompositeIndexes(ctx, t, shardID, typeName, typeID, uid, rowMap); err != nil {
+		return err
+	}
 
 	// Delete the packed Node Row KV itself.
 	GlobalMetrics.NodeRowsDeleted.Add(1)
 	DefaultStats().RecordTableMutation(t.ns, typeName, 1)
-	_ = t.kvTxn.Delete(nodeKey)
+	if err := t.kvTxn.Delete(nodeKey); err != nil {
+		return err
+	}
 
 	// Delete outgoing & reverse edges.
 	for _, attr := range allEdgeAttrs {

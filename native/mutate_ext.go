@@ -205,8 +205,8 @@ func (t *Txn) CheckAndReserveCompositeUnique(uniqueKeyName string, compositeToke
 		}
 	}
 
-	// Serialize concurrent BadgerDB checks on the same composite unique key.
-	t.lockLocalUniqueKeys(key)
+	// Track unique key for commit-time OCC conflict detection on local BadgerDB.
+	t.trackLocalUniqueKeys(key)
 	resMap, err := t.kvTxn.BatchGet([][]byte{key})
 	if err != nil {
 		return 0, err
@@ -229,6 +229,7 @@ func (t *Txn) CheckAndReserveCompositeUnique(uniqueKeyName string, compositeToke
 func (t *Txn) DeleteCompositeUnique(uniqueKeyName string, compositeToken string) error {
 	attrID := flat.PredicateToAttrID("__uniq." + uniqueKeyName)
 	key := flat.EncodeUniqueKey(0, t.ns, attrID, []byte(compositeToken))
+	t.trackLocalUniqueKeys(key)
 	return t.kvTxn.Delete(key)
 }
 
@@ -251,8 +252,8 @@ func (t *Txn) LookupUniqueUID(ctx context.Context, bctx *BatchWriteContext, rawA
 		return 0, false, err
 	}
 	key := flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(toks[0]))
-	// Serialize concurrent BadgerDB checks on the same composite unique key.
-	t.lockLocalUniqueKeys(key)
+	// Track unique key for commit-time OCC conflict detection on local BadgerDB.
+	t.trackLocalUniqueKeys(key)
 	resMap, err := t.kvTxn.BatchGet([][]byte{key})
 	if err != nil {
 		return 0, false, err

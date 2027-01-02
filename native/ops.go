@@ -191,7 +191,7 @@ func (t *Txn) UpdateNodeFields(ctx context.Context, bctx *BatchWriteContext, uid
 					}
 					if uniqueAttrs[f.Attr] && pickUniqueTokenizer(meta.tokenizers) != nil && tk.Identifier() == pickUniqueTokenizer(meta.tokenizers).Identifier() {
 						uKey := flat.EncodeUniqueKey(0, t.ns, meta.attrID, []byte(token))
-						t.lockLocalUniqueKeys(uKey)
+						t.trackLocalUniqueKeys(uKey)
 						var uidBuf [8]byte
 						binary.BigEndian.PutUint64(uidBuf[:], uid)
 						if err := t.kvTxn.Set(uKey, uidBuf[:]); err != nil {

@@ -99,9 +99,17 @@ func writeCompositeIndexes(ctx context.Context, t *Txn, shardID uint16, typeName
 					continue
 				}
 			}
-			t.lockLocalUniqueKeys(uKey)
-			if item, gerr := t.kvTxn.Get(uKey); gerr == nil {
-				if existingBytes, verr := item.ValueCopy(nil); verr == nil && len(existingBytes) == 8 {
+			t.trackLocalUniqueKeys(uKey)
+			item, gerr := t.kvTxn.Get(uKey)
+			if gerr != nil && !errors.Is(gerr, x.ErrKeyNotFound) {
+				return gerr
+			}
+			if gerr == nil {
+				existingBytes, verr := item.ValueCopy(nil)
+				if verr != nil {
+					return verr
+				}
+				if len(existingBytes) == 8 {
 					existingUID := binary.BigEndian.Uint64(existingBytes)
 					if existingUID != uid {
 						return errors.Errorf("native: duplicate composite unique key (%s.%s)", typeName, cidx.Name)
@@ -132,9 +140,15 @@ func updateCompositeIndexes(ctx context.Context, t *Txn, shardID uint16, typeNam
 		}
 		cAttrID := flat.CompositeAttrID(typeName, cidx.Name)
 		if oldValid {
-			_ = t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, cAttrID, oldTuple, uid)
+			if err := t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, cAttrID, oldTuple, uid); err != nil {
+				return err
+			}
 			if cidx.Unique {
-				_ = t.kvTxn.Delete(flat.EncodeUniqueKey(0, t.ns, cAttrID, oldTuple))
+				oldUKey := flat.EncodeUniqueKey(0, t.ns, cAttrID, oldTuple)
+				t.trackLocalUniqueKeys(oldUKey)
+				if err := t.kvTxn.Delete(oldUKey); err != nil {
+					return err
+				}
 			}
 		}
 		if newValid && cidx.State != FieldStateDeleteOnly {
@@ -143,9 +157,17 @@ func updateCompositeIndexes(ctx context.Context, t *Txn, shardID uint16, typeNam
 			}
 			if cidx.Unique {
 				uKey := flat.EncodeUniqueKey(0, t.ns, cAttrID, newTuple)
-				t.lockLocalUniqueKeys(uKey)
-			if item, gerr := t.kvTxn.Get(uKey); gerr == nil {
-					if existingBytes, verr := item.ValueCopy(nil); verr == nil && len(existingBytes) == 8 {
+				t.trackLocalUniqueKeys(uKey)
+				item, gerr := t.kvTxn.Get(uKey)
+				if gerr != nil && !errors.Is(gerr, x.ErrKeyNotFound) {
+					return gerr
+				}
+				if gerr == nil {
+					existingBytes, verr := item.ValueCopy(nil)
+					if verr != nil {
+						return verr
+					}
+					if len(existingBytes) == 8 {
 						existingUID := binary.BigEndian.Uint64(existingBytes)
 						if existingUID != uid {
 							return errors.Errorf("native: duplicate composite unique key (%s.%s)", typeName, cidx.Name)
@@ -163,25 +185,35 @@ func updateCompositeIndexes(ctx context.Context, t *Txn, shardID uint16, typeNam
 	return nil
 }
 
-func deleteCompositeIndexes(ctx context.Context, t *Txn, shardID uint16, typeName string, typeID uint32, uid uint64, rowMap map[uint32]flat.RowField) {
+func deleteCompositeIndexes(ctx context.Context, t *Txn, shardID uint16, typeName string, typeID uint32, uid uint64, rowMap map[uint32]flat.RowField) error {
 	if rowMap == nil {
-		return
+		return nil
 	}
 	catSchema, ok := DefaultCatalog().GetSchema(t.ns, typeID)
 	if !ok || len(catSchema.CompositeIndexes) == 0 {
-		return
+		return nil
 	}
 	for _, cidx := range catSchema.CompositeIndexes {
 		tupleBytes, valid, err := buildCompositeTupleFromRow(ctx, t.ns, cidx, rowMap)
-		if err != nil || !valid {
+		if err != nil {
+			return err
+		}
+		if !valid {
 			continue
 		}
 		cAttrID := flat.CompositeAttrID(typeName, cidx.Name)
-		_ = t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, cAttrID, tupleBytes, uid)
+		if err := t.store.engine.DeleteIndex(t.kvTxn, shardID, t.ns, cAttrID, tupleBytes, uid); err != nil {
+			return err
+		}
 		if cidx.Unique {
-			_ = t.kvTxn.Delete(flat.EncodeUniqueKey(0, t.ns, cAttrID, tupleBytes))
+			uKey := flat.EncodeUniqueKey(0, t.ns, cAttrID, tupleBytes)
+			t.trackLocalUniqueKeys(uKey)
+			if err := t.kvTxn.Delete(uKey); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }
 
 // prefixUpperBound returns the smallest byte slice strictly greater than all keys starting with `prefix`.

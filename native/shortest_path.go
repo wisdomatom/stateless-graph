@@ -718,19 +718,23 @@ func (h *biDijkHeap) Pop() any {
 	return item
 }
 
+type biDijkState struct {
+	uid   uint64
+	depth int
+}
+
 type biDijkPrev struct {
 	uid       uint64
+	depth     int
 	predicate string
 	weight    float64
 	facets    map[string]any
 }
 
-// runBidirectionalDijkstra executes optimal two-sided Dijkstra using KeyTypeEdge + KeyTypeReverse
-// (both carrying facets/weights), reducing search space from O(b^d) to O(2*b^(d/2)).
-// runBidirectionalDijkstra runs exact weighted Bidirectional Dijkstra using balanced frontier
-// selection (expanding the smaller priority queue) and speculative heap-top parallel prefetching
-// (batching up to 32 uncached frontier nodes into concurrent KV scans) to minimize TiKV RPC rounds
-// while preserving strict Dijkstra optimality.
+// runBidirectionalDijkstra runs exact hop-constrained weighted Bidirectional Dijkstra over
+// (uid, depth) states with Pareto dominance pruning, balanced frontier selection (expanding
+// the smaller priority queue), and speculative heap-top parallel prefetching (batching up to
+// 32 uncached frontier nodes into concurrent KV scans).
 func runBidirectionalDijkstra(
 	ctx context.Context,
 	fromUID, toUID uint64,
@@ -742,14 +746,16 @@ func runBidirectionalDijkstra(
 	adjCache map[uint64][]cachedEdge,
 	revAdjCache map[uint64][]cachedEdge,
 ) (*PathResult, error) {
-	fwdDist := map[uint64]float64{fromUID: 0}
-	bwdDist := map[uint64]float64{toUID: 0}
-	fwdDepth := map[uint64]int{fromUID: 0}
-	bwdDepth := map[uint64]int{toUID: 0}
-	fwdPrev := map[uint64]biDijkPrev{}
-	bwdPrev := map[uint64]biDijkPrev{}
-	fwdSettled := map[uint64]bool{}
-	bwdSettled := map[uint64]bool{}
+	fwdStart := biDijkState{uid: fromUID, depth: 0}
+	bwdStart := biDijkState{uid: toUID, depth: 0}
+	fwdDist := map[biDijkState]float64{fwdStart: 0}
+	bwdDist := map[biDijkState]float64{bwdStart: 0}
+	fwdByUID := map[uint64]map[int]float64{fromUID: {0: 0}}
+	bwdByUID := map[uint64]map[int]float64{toUID: {0: 0}}
+	fwdPrev := map[biDijkState]biDijkPrev{}
+	bwdPrev := map[biDijkState]biDijkPrev{}
+	fwdSettled := map[biDijkState]bool{}
+	bwdSettled := map[biDijkState]bool{}
 
 	fwdPQ := &biDijkHeap{{uid: fromUID, dist: 0, depth: 0}}
 	bwdPQ := &biDijkHeap{{uid: toUID, dist: 0, depth: 0}}
@@ -760,17 +766,42 @@ func runBidirectionalDijkstra(
 	if maxWeight > 0 {
 		bestDist = maxWeight + 1e-12
 	}
-	var bestMeet uint64
+	var bestMeetUID uint64
+	var bestMeetFwdDepth int
+	var bestMeetBwdDepth int
 	found := false
 
 	const prefetchBatchMax = 32
 	const prefetchHeapScanMax = 64
 
+	// isDominated returns true if there already exists a state for uid with depth <= d and dist <= nd.
+	isDominated := func(byUID map[uint64]map[int]float64, uid uint64, d int, nd float64) bool {
+		m, ok := byUID[uid]
+		if !ok {
+			return false
+		}
+		for ed, edist := range m {
+			if ed <= d && edist <= nd {
+				return true
+			}
+		}
+		return false
+	}
+
+	recordState := func(byUID map[uint64]map[int]float64, uid uint64, d int, nd float64) {
+		m, ok := byUID[uid]
+		if !ok {
+			m = make(map[int]float64, 2)
+			byUID[uid] = m
+		}
+		m[d] = nd
+	}
+
 	fetchWithPrefetch := func(
 		uid uint64,
 		pq *biDijkHeap,
-		settled map[uint64]bool,
-		distMap map[uint64]float64,
+		settled map[biDijkState]bool,
+		distMap map[biDijkState]float64,
 		otherMin float64,
 		cache map[uint64][]cachedEdge,
 		batchFetch func([]uint64) error,
@@ -794,7 +825,8 @@ func runBidirectionalDijkstra(
 		adjMu.RLock()
 		for i := 0; i < scanLim && len(batch) < prefetchBatchMax; i++ {
 			cand := (*pq)[i]
-			if cand.depth >= maxDepth || settled[cand.uid] || cand.dist > distMap[cand.uid] {
+			st := biDijkState{uid: cand.uid, depth: cand.depth}
+			if cand.depth >= maxDepth || settled[st] || cand.dist > distMap[st] {
 				continue
 			}
 			if found && cand.dist+otherMin >= bestDist {
@@ -838,10 +870,11 @@ func runBidirectionalDijkstra(
 	}
 
 	// Prune stale top entries so PQ.Len() and (*PQ)[0].dist stay accurate for balanced selection.
-	pruneTop := func(pq *biDijkHeap, settled map[uint64]bool, distMap map[uint64]float64) {
+	pruneTop := func(pq *biDijkHeap, settled map[biDijkState]bool, distMap map[biDijkState]float64) {
 		for pq.Len() > 0 {
 			top := (*pq)[0]
-			if settled[top.uid] || top.dist > distMap[top.uid] {
+			st := biDijkState{uid: top.uid, depth: top.depth}
+			if settled[st] || top.dist > distMap[st] {
 				heap.Pop(pq)
 				continue
 			}
@@ -871,10 +904,11 @@ func runBidirectionalDijkstra(
 		// Exactness is strictly guaranteed by the termination bound fwdMin + bwdMin >= bestDist.
 		if fwdPQ.Len() <= bwdPQ.Len() {
 			cur := heap.Pop(fwdPQ).(biDijkEntry)
-			if fwdSettled[cur.uid] || cur.dist > fwdDist[cur.uid] {
+			curSt := biDijkState{uid: cur.uid, depth: cur.depth}
+			if fwdSettled[curSt] || cur.dist > fwdDist[curSt] {
 				continue
 			}
-			fwdSettled[cur.uid] = true
+			fwdSettled[curSt] = true
 			if cur.depth >= maxDepth {
 				continue
 			}
@@ -882,6 +916,7 @@ func runBidirectionalDijkstra(
 			if err != nil {
 				return nil, err
 			}
+			nextDepth := cur.depth + 1
 			for _, e := range edges {
 				nd := cur.dist + e.weight
 				if maxWeight > 0 && nd > maxWeight {
@@ -890,27 +925,38 @@ func runBidirectionalDijkstra(
 				if found && nd+bwdMin >= bestDist {
 					continue
 				}
-				if prev, ok := fwdDist[e.toUID]; !ok || nd < prev {
-					fwdDist[e.toUID] = nd
-					fwdDepth[e.toUID] = cur.depth + 1
-					fwdPrev[e.toUID] = biDijkPrev{uid: cur.uid, predicate: e.predicate, weight: e.weight, facets: e.facets}
-					heap.Push(fwdPQ, biDijkEntry{uid: e.toUID, dist: nd, depth: cur.depth + 1})
-					if bd, okB := bwdDist[e.toUID]; okB && cur.depth+1+bwdDepth[e.toUID] <= maxDepth {
-						total := nd + bd
-						if (maxWeight <= 0 || total <= maxWeight) && total < bestDist {
-							bestDist = total
-							bestMeet = e.toUID
-							found = true
+				if isDominated(fwdByUID, e.toUID, nextDepth, nd) {
+					continue
+				}
+				nextSt := biDijkState{uid: e.toUID, depth: nextDepth}
+				if prev, ok := fwdDist[nextSt]; !ok || nd < prev {
+					fwdDist[nextSt] = nd
+					recordState(fwdByUID, e.toUID, nextDepth, nd)
+					fwdPrev[nextSt] = biDijkPrev{uid: cur.uid, depth: cur.depth, predicate: e.predicate, weight: e.weight, facets: e.facets}
+					heap.Push(fwdPQ, biDijkEntry{uid: e.toUID, dist: nd, depth: nextDepth})
+					if bMap, okB := bwdByUID[e.toUID]; okB {
+						for bd, bdist := range bMap {
+							if nextDepth+bd <= maxDepth {
+								total := nd + bdist
+								if (maxWeight <= 0 || total <= maxWeight) && total < bestDist {
+									bestDist = total
+									bestMeetUID = e.toUID
+									bestMeetFwdDepth = nextDepth
+									bestMeetBwdDepth = bd
+									found = true
+								}
+							}
 						}
 					}
 				}
 			}
 		} else {
 			cur := heap.Pop(bwdPQ).(biDijkEntry)
-			if bwdSettled[cur.uid] || cur.dist > bwdDist[cur.uid] {
+			curSt := biDijkState{uid: cur.uid, depth: cur.depth}
+			if bwdSettled[curSt] || cur.dist > bwdDist[curSt] {
 				continue
 			}
-			bwdSettled[cur.uid] = true
+			bwdSettled[curSt] = true
 			if cur.depth >= maxDepth {
 				continue
 			}
@@ -918,6 +964,7 @@ func runBidirectionalDijkstra(
 			if err != nil {
 				return nil, err
 			}
+			nextDepth := cur.depth + 1
 			for _, e := range edges {
 				nd := cur.dist + e.weight
 				if maxWeight > 0 && nd > maxWeight {
@@ -926,17 +973,27 @@ func runBidirectionalDijkstra(
 				if found && fwdMin+nd >= bestDist {
 					continue
 				}
-				if prev, ok := bwdDist[e.toUID]; !ok || nd < prev {
-					bwdDist[e.toUID] = nd
-					bwdDepth[e.toUID] = cur.depth + 1
-					bwdPrev[e.toUID] = biDijkPrev{uid: cur.uid, predicate: e.predicate, weight: e.weight, facets: e.facets}
-					heap.Push(bwdPQ, biDijkEntry{uid: e.toUID, dist: nd, depth: cur.depth + 1})
-					if fd, okF := fwdDist[e.toUID]; okF && cur.depth+1+fwdDepth[e.toUID] <= maxDepth {
-						total := fd + nd
-						if (maxWeight <= 0 || total <= maxWeight) && total < bestDist {
-							bestDist = total
-							bestMeet = e.toUID
-							found = true
+				if isDominated(bwdByUID, e.toUID, nextDepth, nd) {
+					continue
+				}
+				nextSt := biDijkState{uid: e.toUID, depth: nextDepth}
+				if prev, ok := bwdDist[nextSt]; !ok || nd < prev {
+					bwdDist[nextSt] = nd
+					recordState(bwdByUID, e.toUID, nextDepth, nd)
+					bwdPrev[nextSt] = biDijkPrev{uid: cur.uid, depth: cur.depth, predicate: e.predicate, weight: e.weight, facets: e.facets}
+					heap.Push(bwdPQ, biDijkEntry{uid: e.toUID, dist: nd, depth: nextDepth})
+					if fMap, okF := fwdByUID[e.toUID]; okF {
+						for fd, fdist := range fMap {
+							if fd+nextDepth <= maxDepth {
+								total := fdist + nd
+								if (maxWeight <= 0 || total <= maxWeight) && total < bestDist {
+									bestDist = total
+									bestMeetUID = e.toUID
+									bestMeetFwdDepth = fd
+									bestMeetBwdDepth = nextDepth
+									found = true
+								}
+							}
 						}
 					}
 				}
@@ -949,32 +1006,32 @@ func runBidirectionalDijkstra(
 	}
 
 	var leftSteps []PathStep
-	for cur := bestMeet; cur != fromUID; {
+	for cur := (biDijkState{uid: bestMeetUID, depth: bestMeetFwdDepth}); cur != fwdStart; {
 		p := fwdPrev[cur]
 		leftSteps = append(leftSteps, PathStep{
 			FromUID:   p.uid,
-			ToUID:     cur,
+			ToUID:     cur.uid,
 			Predicate: p.predicate,
 			Weight:    p.weight,
 			Facets:    p.facets,
 		})
-		cur = p.uid
+		cur = biDijkState{uid: p.uid, depth: p.depth}
 	}
 	for i, j := 0, len(leftSteps)-1; i < j; i, j = i+1, j-1 {
 		leftSteps[i], leftSteps[j] = leftSteps[j], leftSteps[i]
 	}
 
 	var rightSteps []PathStep
-	for cur := bestMeet; cur != toUID; {
+	for cur := (biDijkState{uid: bestMeetUID, depth: bestMeetBwdDepth}); cur != bwdStart; {
 		p := bwdPrev[cur]
 		rightSteps = append(rightSteps, PathStep{
-			FromUID:   cur,
+			FromUID:   cur.uid,
 			ToUID:     p.uid,
 			Predicate: p.predicate,
 			Weight:    p.weight,
 			Facets:    p.facets,
 		})
-		cur = p.uid
+		cur = biDijkState{uid: p.uid, depth: p.depth}
 	}
 
 	steps := append(leftSteps, rightSteps...)

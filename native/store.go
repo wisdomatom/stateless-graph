@@ -57,19 +57,90 @@ type Txn struct {
 	vectorDirty bool
 	hnswCache   *hnsw.TxnCache
 
-	// Per-transaction local striped locks (active only on non-TiKV local BadgerDB where
-	// DetectConflicts is disabled). Strict lock hierarchy: nodeStripes BEFORE uniqueStripes.
-	heldNodeStripes   []int
-	heldUniqueStripes []int
+	// Per-transaction Optimistic Concurrency Control (OCC) state, active only on local
+	// BadgerDB where DetectConflicts is disabled. Eliminates deadlocks from incremental
+	// lock acquisition and detects both concurrent duplicate unique keys and lost updates.
+	occ           *localOCCTracker
+	occReadVer    uint64
+	occActive     bool
+	occNodeKeys   []uint64
+	occUniqueKeys []uint64
 
 	rowCacheMu sync.Mutex
 	rowCache   map[string][]byte // Per-snapshot read-only NodeRow cache (unused for write txns)
 }
 
-var (
-	localNodeStripes   [1024]sync.Mutex
-	localUniqueStripes [1024]sync.Mutex
-)
+// ErrTxnConflict is returned when a local BadgerDB write transaction conflicts
+// with a concurrent committed transaction under commit-time OCC.
+var ErrTxnConflict = errors.New("native: transaction conflict, please retry")
+
+type localOCCTracker struct {
+	mu             sync.Mutex
+	ver            uint64
+	keyVer         map[uint64]uint64
+	activeReadVers map[uint64]int
+}
+
+var localOCCRegistry sync.Map // map[x.KVDB]*localOCCTracker
+
+func getLocalOCC(db x.KVDB) *localOCCTracker {
+	if db == nil {
+		return nil
+	}
+	if v, ok := localOCCRegistry.Load(db); ok {
+		return v.(*localOCCTracker)
+	}
+	created := &localOCCTracker{
+		keyVer:         make(map[uint64]uint64, 256),
+		activeReadVers: make(map[uint64]int, 32),
+	}
+	actual, _ := localOCCRegistry.LoadOrStore(db, created)
+	return actual.(*localOCCTracker)
+}
+
+func (o *localOCCTracker) beginWrite() uint64 {
+	o.mu.Lock()
+	v := o.ver
+	o.activeReadVers[v]++
+	o.mu.Unlock()
+	return v
+}
+
+func (o *localOCCTracker) releaseReadVerLocked(readVer uint64) {
+	if cnt := o.activeReadVers[readVer]; cnt <= 1 {
+		delete(o.activeReadVers, readVer)
+	} else {
+		o.activeReadVers[readVer] = cnt - 1
+	}
+}
+
+func (o *localOCCTracker) discardWrite(readVer uint64) {
+	o.mu.Lock()
+	o.releaseReadVerLocked(readVer)
+	o.mu.Unlock()
+}
+
+func (o *localOCCTracker) pruneLocked() {
+	const maxEntries = 32768
+	if len(o.keyVer) <= maxEntries {
+		return
+	}
+	if len(o.activeReadVers) == 0 {
+		clear(o.keyVer)
+		return
+	}
+	var minActive uint64 = math.MaxUint64
+	for rv := range o.activeReadVers {
+		if rv < minActive {
+			minActive = rv
+		}
+	}
+	for k, v := range o.keyVer {
+		if v <= minActive {
+			delete(o.keyVer, k)
+		}
+	}
+}
 
 func (t *Txn) isTiKVBackend() bool {
 	if lu, ok := t.kvTxn.(x.LazyUniqueKVTxn); ok && lu.SupportsLazyUnique() {
@@ -78,70 +149,39 @@ func (t *Txn) isTiKVBackend() bool {
 	return false
 }
 
-func (t *Txn) lockLocalNodeKey(key []byte) {
-	if t == nil || !t.isWrite || t.isTiKVBackend() || len(key) == 0 {
+func (t *Txn) trackLocalNodeKey(key []byte) {
+	if t == nil || !t.occActive || len(key) == 0 {
 		return
 	}
-	idx := int(farm.Fingerprint32(key) & 1023)
-	for _, held := range t.heldNodeStripes {
-		if held == idx {
+	fp := farm.Fingerprint64(key)
+	for _, existing := range t.occNodeKeys {
+		if existing == fp {
 			return
 		}
 	}
-	localNodeStripes[idx].Lock()
-	t.heldNodeStripes = append(t.heldNodeStripes, idx)
+	t.occNodeKeys = append(t.occNodeKeys, fp)
 }
 
-func (t *Txn) lockLocalUniqueKeys(keys ...[]byte) {
-	if t == nil || !t.isWrite || t.isTiKVBackend() || len(keys) == 0 {
+func (t *Txn) trackLocalUniqueKeys(keys ...[]byte) {
+	if t == nil || !t.occActive || len(keys) == 0 {
 		return
 	}
-	need := make([]int, 0, len(keys))
 	for _, k := range keys {
 		if len(k) == 0 {
 			continue
 		}
-		idx := int(farm.Fingerprint32(k) & 1023)
-		already := false
-		for _, held := range t.heldUniqueStripes {
-			if held == idx {
-				already = true
+		fp := farm.Fingerprint64(k)
+		dup := false
+		for _, existing := range t.occUniqueKeys {
+			if existing == fp {
+				dup = true
 				break
 			}
 		}
-		if !already {
-			need = append(need, idx)
+		if !dup {
+			t.occUniqueKeys = append(t.occUniqueKeys, fp)
 		}
 	}
-	if len(need) == 0 {
-		return
-	}
-	// Lock in ascending stripe order to prevent deadlocks across multi-key batches.
-	for i := 1; i < len(need); i++ {
-		for j := i; j > 0 && need[j] < need[j-1]; j-- {
-			need[j], need[j-1] = need[j-1], need[j]
-		}
-	}
-	prev := -1
-	for _, idx := range need {
-		if idx == prev {
-			continue
-		}
-		prev = idx
-		localUniqueStripes[idx].Lock()
-		t.heldUniqueStripes = append(t.heldUniqueStripes, idx)
-	}
-}
-
-func (t *Txn) unlockLocalStripes() {
-	for i := len(t.heldUniqueStripes) - 1; i >= 0; i-- {
-		localUniqueStripes[t.heldUniqueStripes[i]].Unlock()
-	}
-	t.heldUniqueStripes = nil
-	for i := len(t.heldNodeStripes) - 1; i >= 0; i-- {
-		localNodeStripes[t.heldNodeStripes[i]].Unlock()
-	}
-	t.heldNodeStripes = nil
 }
 
 // pickUniqueTokenizer selects the deterministic equality tokenizer for a @uni predicate
@@ -239,12 +279,20 @@ func (s *Store) BeginWithContext(ctx context.Context, ns uint32, update bool) *T
 // Begin starts a new native read or read-write transaction.
 func (s *Store) Begin(ns uint32, update bool) *Txn {
 	kvTxn := s.db.NewTransactionAt(math.MaxUint64, update)
-	return &Txn{
+	txn := &Txn{
 		store:   s,
 		kvTxn:   kvTxn,
 		ns:      ns,
 		isWrite: update,
 	}
+	if update && !txn.isTiKVBackend() {
+		if occ := getLocalOCC(s.db); occ != nil {
+			txn.occ = occ
+			txn.occReadVer = occ.beginWrite()
+			txn.occActive = true
+		}
+	}
+	return txn
 }
 
 // BeginRead starts a read-only snapshot transaction anchored at a single PD TSO timestamp.
@@ -270,13 +318,66 @@ func (s *Store) readTimestamp(ctx context.Context) uint64 {
 	return worker.State.GetTimestamp(true)
 }
 
-// Commit commits all buffered writes in a single batched TiKV 1PC / AsyncCommit round-trip.
+// Commit commits all buffered writes in a single batched TiKV 1PC / AsyncCommit round-trip,
+// or under commit-time OCC conflict validation for local BadgerDB.
 func (t *Txn) Commit(ctx context.Context) error {
 	if t.committed || t.discarded {
 		return nil
 	}
 	t.committed = true
-	defer t.unlockLocalStripes()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			if t.occActive {
+				t.occActive = false
+				t.occ.discardWrite(t.occReadVer)
+			}
+			t.kvTxn.Discard()
+			return err
+		}
+	}
+	if t.occActive {
+		t.occActive = false
+		o := t.occ
+		o.mu.Lock()
+		for _, fp := range t.occUniqueKeys {
+			if v, ok := o.keyVer[fp]; ok && v > t.occReadVer {
+				o.releaseReadVerLocked(t.occReadVer)
+				o.mu.Unlock()
+				t.kvTxn.Discard()
+				return errors.Wrap(x.ErrKeyAlreadyExists, "native: concurrent unique key conflict")
+			}
+		}
+		for _, fp := range t.occNodeKeys {
+			if v, ok := o.keyVer[fp]; ok && v > t.occReadVer {
+				o.releaseReadVerLocked(t.occReadVer)
+				o.mu.Unlock()
+				t.kvTxn.Discard()
+				return ErrTxnConflict
+			}
+		}
+		if err := t.kvTxn.CommitAt(math.MaxUint64, nil); err != nil {
+			o.releaseReadVerLocked(t.occReadVer)
+			o.mu.Unlock()
+			return err
+		}
+		if len(t.occUniqueKeys) > 0 || len(t.occNodeKeys) > 0 {
+			o.ver++
+			curVer := o.ver
+			for _, fp := range t.occUniqueKeys {
+				o.keyVer[fp] = curVer
+			}
+			for _, fp := range t.occNodeKeys {
+				o.keyVer[fp] = curVer
+			}
+			o.pruneLocked()
+		}
+		o.releaseReadVerLocked(t.occReadVer)
+		o.mu.Unlock()
+		if t.vectorDirty {
+			DefaultVectorCache().InvalidateAll()
+		}
+		return nil
+	}
 	if err := t.kvTxn.CommitAt(math.MaxUint64, nil); err != nil {
 		return err
 	}
@@ -292,7 +393,10 @@ func (t *Txn) Discard() {
 		return
 	}
 	t.discarded = true
-	defer t.unlockLocalStripes()
+	if t.occActive {
+		t.occActive = false
+		t.occ.discardWrite(t.occReadVer)
+	}
 	t.kvTxn.Discard()
 }
 
@@ -522,9 +626,9 @@ func (t *Txn) BatchCheckAndReserveUnique(ctx context.Context, bctx *BatchWriteCo
 		return -1, nil
 	}
 
-	// Fallback (BadgerDB / in-memory): serialize concurrent checks on the same unique keys
-	// using striped local locks held until Commit/Discard, then perform 1 BatchGet + Set.
-	t.lockLocalUniqueKeys(keys...)
+	// Fallback (BadgerDB / in-memory): track keys for commit-time OCC conflict detection,
+	// then perform 1 BatchGet + Set.
+	t.trackLocalUniqueKeys(keys...)
 	existing, err := t.kvTxn.BatchGet(keys)
 	if err != nil {
 		return -1, err
